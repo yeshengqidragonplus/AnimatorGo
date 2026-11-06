@@ -262,7 +262,10 @@ describe.skipIf(!hasAssets || !existsSync(sample.skel) || !existsSync(sample.atl
         const tls = kept.filter((tl) => tl.owner === n.slot && (tl.kind === 'color' || tl.kind === 'twoColor' || tl.kind.startsWith('slotColor')))
         const c = slotColorAt(tls, unpackRgba(slot.color), t, is38)
         const own = unpackRgba(n.attachment.data['color'] as number)
-        for (let k = 0; k < 4; k++) expect(Math.abs(d.color[k]! - c[k]! * own[k]! * 255), `${n.path} @${anim?.name ?? 'setup'} ${t.toFixed(3)} 通道 ${k}`).toBeLessThan(1.5)
+        // multiply / screen 的贴图是预乘副本,slot 颜色也预乘(docs/COCOS.md 第 7 节)
+        const pma = slot.blendMode === 2 || slot.blendMode === 3
+        const want = [0, 1, 2, 3].map((k) => c[k]! * own[k]! * (pma && k < 3 ? c[3]! * own[3]! : 1) * 255)
+        for (let k = 0; k < 4; k++) expect(Math.abs(d.color[k]! - want[k]!), `${n.path} @${anim?.name ?? 'setup'} ${t.toFixed(3)} 通道 ${k}`).toBeLessThan(1.5)
       }
     }
     check(null, 0)

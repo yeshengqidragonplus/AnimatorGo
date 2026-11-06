@@ -147,7 +147,9 @@ Spine 的像素 = Cocos 的单位、Y 朝上、角度逆时针,不用换算。�
 (关掉再开 chunk 会换,记错了索引指到别的网格,一屏尖刺)。原生(JSB)下 C++ 批处理不调 JS 的 `fillBuffers`:顶点 / 索引在
 `updateRenderData` 里直接写进 chunk 的共享缓冲、标 `isVertexPositionInWorld`,Web 和原生模拟器里都验过、逐帧像素一致。
 曲线:`cc.RealCurve` 开了权重后控制点是绝对的,Spine 贝塞尔逐点还原;引擎按 1e-6 秒认同一时刻的键。图的两个子资源 id 固定
-`@6c48a` / `@f9941`,别的子资源(glTF 网格等)的 id 是按名字算的哈希、没找到算法。剪辑名 = 文件名。详见 [docs/COCOS.md](docs/COCOS.md)。
+`@6c48a` / `@f9941`,别的子资源(glTF 网格等)的 id 是按名字算的哈希、没找到算法。剪辑名 = 文件名。**multiply / screen**:贴图用预乘副本、
+**slot 颜色(含颜色曲线)也预乘**,混合因子取 Spine 的 —— 着色器把颜色的 a 乘不到 rgb,不预乘染色的部件差 41~65 个灰阶;探针
+`tools/cocos/probe/cocos_blend.py` 在 Web / 原生模拟器 / Android 真机上按公式验过。详见 [docs/COCOS.md](docs/COCOS.md)。
 
 Cocos 侧的验证:本机编辑器 `C:/ProgramData/cocos/editors/Creator/3.8.8/CocosCreator.exe`(引擎源码在它的
 `resources/resources/3d/engine/`,写法一律照源码),`--project <工程> --build "configPath=<json>"` 命令行构建 web 版,
@@ -155,7 +157,8 @@ Cocos 侧的验证:本机编辑器 `C:/ProgramData/cocos/editors/Creator/3.8.8/C
 探针工程的生成脚本在 `tools/cocos/probe/`。原生用编辑器自带的模拟器 `engine/native/simulator/Release/SimulatorApp-Win32.exe
 -workdir <build/windows/data>` 跑命令行构出来的 Windows 包(没 VS 时 cmake 那步报错,`data/` 已经齐了;⚠️ workdir 里要放一份
 `config.json`,不然 `waitForConnect` 没初始化、卡在等调试器);两边都用 `AgcCapture.ts` 渲到 RenderTexture 读像素交给
-collect.mjs,逐帧比。⚠️ 浏览器面板藏着时页面的 rAF 不走,引擎初始化卡在等第一帧 —— 打开构建目录旁的
+collect.mjs,逐帧比;Android 真机:`build-android.json` 命令行构建只生成 gradle 工程,自己 `gradlew.bat probe:assembleDebug`(JDK 17,SDK / NDK
+路径在 `~/.CocosCreator/profiles/v2/packages/android.json`),`adb reverse tcp:8082 tcp:8082` 把帧送回电脑。⚠️ 浏览器面板藏着时页面的 rAF 不走,引擎初始化卡在等第一帧 —— 打开构建目录旁的
 `probe.html`(把 `requestAnimationFrame` 换成 `setTimeout` 再加载 `index.js`);探针场景的相机要清颜色(`_clearFlags=7`),不然
 面板藏着时绘制缓冲不清、截图全是上一帧的鬼影。端到端测试把写出的 prefab 和 `.anim` 读回来按 Cocos 的规则算四角 / 网格顶点 /
 谁被裁 / 显隐 / 先后 / 颜色(网格顶点 import 运行时那份蒙皮代码算),和 Spine 求值比。

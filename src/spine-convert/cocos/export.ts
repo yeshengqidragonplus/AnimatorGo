@@ -103,14 +103,18 @@ class Names {
 
 const to255 = (c: Rgba): [number, number, number, number] => [Math.round(c[0] * 255), Math.round(c[1] * 255), Math.round(c[2] * 255), Math.round(c[3] * 255)]
 const mulColor = (p: Rgba, q: Rgba): Rgba => [p[0] * q[0], p[1] * q[1], p[2] * q[2], p[3] * q[3]]
+/** 写进 Sprite / AnimatorGoMesh 的颜色:multiply / screen(贴图是预乘副本)的 slot 颜色也预乘,混合出来才是 Spine 的 s·a(见 BLEND_OF_MODE) */
+const blendColor = (c: Rgba, pma: boolean): [number, number, number, number] => to255(pma ? [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]] : c)
 
 /**
  * slot 的混合模式 → Sprite 的混合因子。贴图是直通 alpha 的,着色器输出 color × texture(不预乘):
  * - normal:   src·a + dst·(1 − a)
  * - additive: src·a + dst                       精确
- * - multiply: dst·src + dst·(1 − a) —— 要等于 Spine 的 dst·(src·a + 1 − a),贴图得是预乘的(src = rgb·a),
- *             所以 multiply / screen 的 slot 用一张预乘过的副本;slot 的 alpha 动画在它们上面只是近似(颜色里的 a 乘不到 rgb)
- * - screen:   src + dst·(1 − src)             同样要预乘的贴图
+ * - multiply: dst·src + dst·(1 − a) —— 要等于 Spine 的 dst·(s·a + 1 − a),进混合器的 rgb 得是 s·a(s = 贴图 × slot 颜色的 rgb,a 同理):
+ *             贴图用预乘过的副本(rgb·a),slot 颜色也预乘(blendColor:rgb × a),两个 a 就都乘上了;颜色曲线同样写预乘后的值。
+ *             slot 颜色不预乘的话,染成 (1, .5, .8, .6) 的部件差 41(multiply)~ 65(screen)个灰阶 —— 2026-11-06 探针
+ *             tools/cocos/probe/cocos_blend.py 在 Web / 原生模拟器上量的;预乘后 Web / 模拟器 / Pixel 6a 真机 16 行全部对上(差 ≤ 1)
+ * - screen:   src + dst·(1 − src)             同样:预乘的贴图 + 预乘的 slot 颜色
  */
 const BLEND_OF_MODE: readonly { src: number; dst: number; pma: boolean; name: string }[] = [
   { src: BLEND.SRC_ALPHA, dst: BLEND.ONE_MINUS_SRC_ALPHA, pma: false, name: 'normal' },
@@ -590,7 +594,7 @@ export function exportToCocos(input: SkeletonPart, atlas: Atlas, sources: Readon
     }
     const image = images.get(region, b.pma)
     if (image === null) return
-    const color = to255(mulColor(slotColor, ownColor))
+    const color = blendColor(mulColor(slotColor, ownColor), b.pma)
 
     // 图片部件:cc.Sprite,零脚本
     if (a.type === 'region' && !clippedSlots.has(slotIndex)) {
@@ -674,7 +678,7 @@ export function exportToCocos(input: SkeletonPart, atlas: Atlas, sources: Readon
     if (slot.darkColor !== -1) issues.loss(`slot.${slot.name}`, '两色染色(dark color)在 Cocos 里没有对应物,只保留亮色')
     const b = BLEND_OF_MODE[slot.blendMode]
     if (b !== undefined && b.pma && nodesOfSlot.has(i)) {
-      issues.add('info', `slot.${slot.name}`, `${b.name} 混合:贴图用预乘 alpha 的副本 + 混合因子,与 Spine 相同;这个 slot 上的 alpha 动画只是近似(淡出时暗部不跟着减)`)
+      issues.add('info', `slot.${slot.name}`, `${b.name} 混合:贴图用预乘 alpha 的副本、slot 颜色也预乘,混合因子取 Spine 的,结果与 Spine 相同;颜色曲线两个关键帧之间按预乘后的值直线插值,rgb 和 a 同时变的那一段略有差别`)
     }
   })
   if (named.length > 0) {
@@ -975,13 +979,14 @@ function slotTracks(part: SkeletonPart, anim: AnimationData, timelines: readonly
     const nodes = nodesOfSlot.get(slotIndex)
     if (slot === undefined || nodes === undefined) continue
     const setupColor = unpackRgba(slot.color)
+    const pma = BLEND_OF_MODE[slot.blendMode]?.pma ?? false
     const curved = list.some((t) => t.frames.some((f) => f['curve'] === 'bezier'))
     const times = curved ? sampleTimes(durationOf(anim), list) : keyTimesWithSteps(list)
     const colors = times.map((time) => slotColorAt(list, setupColor, time, is38))
     if (curved) issues.add('approximated', `color[${slot.name}]`, `颜色曲线按 ${SAMPLE_FPS} fps 采样成线性关键帧`)
     for (const node of nodes) {
       if (node.kind === 'clip') continue
-      const channels = [0, 1, 2, 3].map((k) => linearKeys(times, colors.map((c) => to255(mulColor(c, node.ownColor))[k]!)))
+      const channels = [0, 1, 2, 3].map((k) => linearKeys(times, colors.map((c) => blendColor(mulColor(c, node.ownColor), pma)[k]!)))
       out.push({ kind: 'color', path: [{ node: node.path }, { component: node.kind === 'sprite' ? 'cc.Sprite' : MESH_CLASS }, 'color'], channels })
     }
   }

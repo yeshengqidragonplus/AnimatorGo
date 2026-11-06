@@ -1,6 +1,6 @@
 ﻿"""把导出的 prefab 嵌进探针工程的场景里看(不走 PrefabInstance,直接把节点树搬进场景),并挂上采帧组件。
 
-用法:python cocos_view.py <名字>…    名字是 export 目录下的骨架名,或 p1(探针自己的 Sprite 场景)
+用法:python cocos_view.py <名字>…    名字是 export 目录下的骨架名,或 p1(探针自己的 Sprite 场景)、blend(混合模式探针,见 cocos_blend.py)
   - 读 <probe>/assets/export/<名字>/<名字>.prefab
   - 写 <probe>/assets/view_<名字>.scene(Canvas + 相机 + 这棵节点树,角色缩到 0.3 倍好看全貌)
   - 每个场景的 Canvas 挂 AgcCapture(tools/cocos/probe/AgcCapture.ts,拷进工程):定格采帧、POST 给 collect.mjs,
@@ -14,6 +14,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cocos_probe import ROOT, fid, meta, p1, scene, uid, write_json  # noqa: E402
+import cocos_blend  # noqa: E402
 
 SCALE = 0.3
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -41,7 +42,7 @@ def capture(doc, canvas, tag, nxt):
     doc.comp(canvas, compress_uuid(CAPTURE_UUID), tag=tag, steps=4, next=nxt, server='http://127.0.0.1:8082')
 
 
-def embed(doc, canvas, name):
+def embed(doc, canvas, name, pos=(0, -90), scale=SCALE):
     prefab = json.load(open(f'{ROOT}/assets/export/{name}/{name}.prefab', encoding='utf-8'))
     # 旧下标 → 新下标;PrefabInfo / CompPrefabInfo 不搬,引用改成 null
     remap = {}
@@ -72,8 +73,8 @@ def embed(doc, canvas, name):
             if i == root_old:
                 o['_parent'] = doc.ref(canvas)
                 # 角色原点一般在脚下,往下挪一点居中
-                o['_lpos'] = {'__type__': 'cc.Vec3', 'x': 0, 'y': -90, 'z': 0}
-                o['_lscale'] = {'__type__': 'cc.Vec3', 'x': SCALE, 'y': SCALE, 'z': 1}
+                o['_lpos'] = {'__type__': 'cc.Vec3', 'x': pos[0], 'y': pos[1], 'z': 0}
+                o['_lscale'] = {'__type__': 'cc.Vec3', 'x': scale, 'y': scale, 'z': 1}
         doc.objs.append(o)
     doc.objs[canvas]['_children'].append(doc.ref(remap[root_old]))
 
@@ -88,11 +89,14 @@ def main(names):
         after = lambda doc, canvas, n=n, nxt=nxt: capture(doc, canvas, n, nxt)
         if n == 'p1':
             sid = scene('p1', p1, after)
+        elif n == 'blend':
+            # 混合探针:骨架原尺寸放正中,清屏色是公式里的 d
+            sid = scene(sname, lambda doc, canvas: embed(doc, canvas, cocos_blend.NAME, pos=(0, 0), scale=1), after, clear=cocos_blend.DST)
         else:
             sid = scene(sname, lambda doc, canvas, n=n: embed(doc, canvas, n), after)
         scenes.append({'url': f'db://assets/{sname}.scene', 'uuid': sid})
         print('scene', sname, sid, '→', nxt or '(end)')
-    for fname in ('build.json', 'build-legacy.json', 'build-windows.json'):
+    for fname in ('build.json', 'build-legacy.json', 'build-windows.json', 'build-android.json'):
         p = f'{ROOT}/{fname}'
         if not os.path.exists(p):
             continue

@@ -345,8 +345,9 @@ Unity batchmode 自检 + `angry` 三套皮肤各渲两帧肉眼看(见下)。
 路线已定(2026-09-09,见 [DECISIONS.md](DECISIONS.md)):**Spine → Unity 先做正常动画,
 VAT(GPU 顶点动画贴图)是终局、以后做。** 下面按依赖顺序:
 
-1. **Cocos 的收尾**:像素级和 Unity 的渲染工具逐帧比;multiply / screen 的像素验证;多个角色重叠时 Sorting2D 全局排序会交错
-   (不同 sorting layer 或 `cc.Mask` 隔开,待实测)。
+1. **Cocos 的收尾**:像素级和 Unity 的渲染工具逐帧比;多个角色重叠时 Sorting2D 全局排序会交错(不同 sorting layer 或 `cc.Mask`
+   隔开,待实测)。
+   ~~multiply / screen 的像素验证~~ 已做(2026-11-06),顺带修了染色 slot 的偏差,见下文
    ~~原生平台(JSB)的适配~~ 已做(2026-11-06),见下文
    ~~加权网格 / deform / 遮罩的脚本组件~~ 已做(2026-11-06),见下文
    ~~Cocos 原生节点 + 动画剪辑,等用户装好 Cocos Creator 再开始~~ 已开始(2026-11-03)
@@ -444,7 +445,13 @@ Spine 绘制顺序画。Cocos 2D 本身没有蒙皮,这是根上的缺口。三�
   标 `isVertexPositionInWorld`(引擎 MotionStreak 的路子),顶点色按顶点填(`_useVertexOpacity`,透明度取 `node._uiProps.opacity`)。
   用编辑器自带的原生模拟器跑命令行构出的 Windows 包验:p1 + 五个样本 64 帧,Web / 原生逐像素一致(最大差 3 个灰阶)。
   坑:模拟器 workdir 没 `config.json` 时 `waitForConnect` 未初始化,卡在等调试器,窗口「未响应」
-- 没做的:像素级和 Unity 比;multiply / screen 像素验证;多角色 Sorting2D 交错
+- multiply / screen 像素验证(2026-11-06):探针 `tools/cocos/probe/cocos_blend.py` 合成 16 行 × 4 格的骨架走正式导出器,Web / 原生模拟器 /
+  Pixel 6a 真机(`adb reverse` 把帧送回 collect.mjs)三处读像素和 Spine 公式比。发现 slot 染色时 multiply 差 41、screen 差 65 个灰阶 ——
+  着色器把颜色的 a 乘不到 rgb;改成导出器把这些 slot 的颜色(和颜色曲线)预乘,三处 16 行全部对上(最大差 1 个灰阶)。
+  坑:3.8.8 的 SDK / NDK 路径在 android 插件自己的 profile(`android.json` 的 `androidSDK.path`),不在 `program.json`;命令行构建
+  android 只生成 gradle 工程不编译,要自己跑 gradlew;NDK r30 的 clang 编不过引擎自带的 rapidjson / enoki,探针工程里盖一份打过补丁的
+  rapidjson + 两个 `-Wno-` 选项(COCOS.md 第 9 节)
+- 没做的:像素级和 Unity 比;多角色 Sorting2D 交错
 
 ### 2026-10-10 并行分支合入 main
 

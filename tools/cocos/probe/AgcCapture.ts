@@ -8,7 +8,7 @@ const { ccclass, property } = _decorator
  * 相机渲到 RenderTexture,读像素 POST 给 tools/cocos/collect.mjs 存成 PNG。
  *
  * Web 和原生(JSB)同一份代码 —— 原生没有 canvas.toDataURL,只能走 readPixels;原生的 XMLHttpRequest 能直接发 Uint8Array。
- * 跑完按 next 跳下一个场景,没有 next 就发一个 all_done 标记,外面轮询到它就收工。
+ * 跑完按 next 跳下一个场景,没有 next 就发一个 all_done 标记,外面轮询到它就收工。场景里没有动画(混合探针)就采一帧 setup。
  */
 @ccclass('AgcCapture')
 export class AgcCapture extends Component {
@@ -41,6 +41,7 @@ export class AgcCapture extends Component {
         for (let i = 0; i < this.steps; i++) this._jobs.push({ clip: clip.name, t: (clip.duration * i) / this.steps, idx: i })
       }
     }
+    if (this._jobs.length === 0) this._jobs.push({ clip: '', t: 0, idx: 0 })
     this._wait = 5
     log(`AgcCapture ${this.tag}:${this._jobs.length} 帧,${JSB ? '原生' : 'Web'}`)
   }
@@ -55,19 +56,21 @@ export class AgcCapture extends Component {
     if (pending) {
       // 定格后等了两帧,RenderTexture 里是上一帧画完的结果
       const px = this._rt.readPixels()
-      if (px) this._send(`${this.tag}_${pending.clip}_${pending.idx}.png`, px, `w=960&h=640&plat=${JSB ? 'jsb' : 'web'}`)
+      if (px) this._send(`${this.tag}_${pending.clip || 'setup'}_${pending.idx}.png`, px, `w=960&h=640&plat=${JSB ? 'jsb' : 'web'}`)
       this._pending = null
     }
     const job = this._jobs.shift()
-    if (!job || !this._anim) {
+    if (!job) {
       this._finish()
       return
     }
-    const st = this._anim.getState(job.clip)
-    st.play()
-    st.pause()
-    st.time = job.t
-    st.sample()
+    if (this._anim && job.clip) {
+      const st = this._anim.getState(job.clip)
+      st.play()
+      st.pause()
+      st.time = job.t
+      st.sample()
+    }
     this._pending = job
     this._wait = 2
   }

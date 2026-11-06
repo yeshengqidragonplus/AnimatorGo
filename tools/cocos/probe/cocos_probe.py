@@ -187,8 +187,8 @@ def clip(name, duration, tracks, wrap=WRAP_LOOP):
 
 
 # ── 场景 ──
-def scene(name, build, after=None):
-    """build(doc, canvas_node) 往画布下加东西;after(doc, canvas_node) 最后再挂点东西(采帧组件)"""
+def scene(name, build, after=None, clear=(0, 0, 0)):
+    """build(doc, canvas_node) 往画布下加东西;after(doc, canvas_node) 最后再挂点东西(采帧组件);clear 是相机清屏色"""
     doc = Doc()
     sid = uid(f'scene/{name}')
     doc.add({'__type__': 'cc.SceneAsset', '_name': name, '_objFlags': 0, '_native': '', 'scene': doc.ref(1), 'asyncLoadAssets': False})
@@ -198,7 +198,7 @@ def scene(name, build, after=None):
     doc.ui_transform(canvas, 960, 640)
     cam_node = doc.node('Camera', canvas, pos=(0, 0, 1000), layer=DEFAULT_LAYER)
     cam = doc.comp(cam_node, 'cc.Camera', _projection=0, _priority=0, _fov=45, _fovAxis=0, _orthoHeight=320, _near=0, _far=2000,
-                   _color=color(0, 0, 0), _depth=1, _stencil=0, _clearFlags=7, _rect={'__type__': 'cc.Rect', 'x': 0, 'y': 0, 'width': 1, 'height': 1},
+                   _color=color(*clear), _depth=1, _stencil=0, _clearFlags=7, _rect={'__type__': 'cc.Rect', 'x': 0, 'y': 0, 'width': 1, 'height': 1},
                    _aperture=19, _shutter=7, _iso=0, _screenScale=1, _visibility=1108344832, _targetTexture=None)
     doc.comp(canvas, 'cc.Canvas', _cameraComponent=doc.ref(cam), _alignCanvasWithScreen=True)
     build(doc, canvas)

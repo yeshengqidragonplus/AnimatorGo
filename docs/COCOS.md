@@ -144,14 +144,18 @@ tangent 定方向、weight 定离端点多远(时间 / 值平面的欧氏距离)
 
 Sprite 自己的混合因子(`gfx.BlendFactor`),贴图直通 alpha、着色器输出 color × texture(不预乘):
 
-| Spine | src / dst | 贴图 |
-|---|---|---|
-| normal | SRC_ALPHA / ONE_MINUS_SRC_ALPHA | 直通 |
-| additive | SRC_ALPHA / ONE | 直通,精确 |
-| multiply | DST_COLOR / ONE_MINUS_SRC_ALPHA | **预乘过的副本**(`<名字>@pma.png`)—— 要等于 Spine 的 dst·(src·a + 1 − a),src 得是 rgb·a |
-| screen | ONE / ONE_MINUS_SRC_COLOR | 预乘过的副本 |
+| Spine | src / dst | 贴图 | slot 颜色 |
+|---|---|---|---|
+| normal | SRC_ALPHA / ONE_MINUS_SRC_ALPHA | 直通 | 原样 |
+| additive | SRC_ALPHA / ONE | 直通,精确 | 原样 |
+| multiply | DST_COLOR / ONE_MINUS_SRC_ALPHA | **预乘过的副本**(`<名字>@pma.png`)—— 要等于 Spine 的 dst·(s·a + 1 − a),进混合器的 rgb 得是 s·a | **也预乘**(rgb × a) |
+| screen | ONE / ONE_MINUS_SRC_COLOR | 预乘过的副本 | 也预乘 |
 
-multiply / screen 的 slot 上 alpha 动画只是近似(颜色里的 a 乘不到 rgb),报 info。像素级验证还没做(第 9 节)。
+s·a 里的 a 是贴图的 a × slot 颜色的 a,着色器只会把 slot 颜色的 a 乘到输出的 a 上、乘不到 rgb,所以 slot 颜色(含颜色曲线的每个键)
+由导出器预乘(`export.ts` 的 `blendColor`)。不预乘的话染成 (1, .5, .8, .6) 的 multiply 部件差 41 个灰阶、screen 差 65 个 —— 2026-11-06
+探针(第 9 节)在 Web 和原生模拟器上量的;预乘后 Web / 原生模拟器 / Pixel 6a 真机 16 行 × 4 格全部和 Spine 公式对上(最大差 1 个灰阶)。
+剩下的近似只有颜色曲线两个关键帧之间:Cocos 对预乘后的值直线插值,rgb 和 a 同时变的那一段和 Spine 的乘积略有差别(只变 a 的淡入淡出
+是精确的),报 info。⚠️ 在引擎里给这些部件的父节点加 `UIOpacity` 淡出,a 同样乘不到 rgb —— 要淡就动 slot 颜色。
 
 ## 8. 端到端测试(`src/spine-convert/cocos/export.test.ts`)
 
@@ -168,7 +172,7 @@ Easter_card(遮罩 + deform + 绘制顺序)。查:setup 和每个关键帧 / 中
 
 探针工程 `C:/Users/zhe.huang/AppData/Local/Temp/agc/probe`(生成脚本在 `tools/cocos/probe/`:`cocos_probe.py` 建工程和基础探针场景,
 `cocos_view.py <名字>…` 把 `assets/export/<名字>/` 的 prefab 节点树嵌进一个带 Canvas 的场景 `view_<名字>`(不走 PrefabInstance,
-角色缩到 0.3 倍)、挂上采帧组件、按参数顺序串成一条链(也认 `p1`)并登记到 build*.json,`sheet.py` 把收到的帧拼成对照图):`pnpm cocos … --out <probe>/assets/export`,
+角色缩到 0.3 倍)、挂上采帧组件、按参数顺序串成一条链(也认 `p1`、`blend`)并登记到 build*.json,`sheet.py` 把收到的帧拼成对照图):`pnpm cocos … --out <probe>/assets/export`,
 `CocosCreator.exe --project … --build "configPath=…/build.json"` 构建 web-desktop(约 25 秒),`.claude/launch.json` 的 `cocos-probe`
 起静态服务、`cocos-collect`(`tools/cocos/collect.mjs`)在 8082 收帧。
 
@@ -200,6 +204,23 @@ MX2_cat 各两条动画四个时刻,网格、deform、遮罩都对;组件关掉�
 (它编成 PNG;GL 读出来是从下往上的,`--flip-web` / `--flip-jsb` 默认都翻),场景按 `next` 串起来,最后发 `all_done.txt`。
 `sheet.py` 认 `AGC_RENDERS` / `AGC_SHEET_OUT` 两个环境变量,分别对 `renders/web` 和 `renders/jsb` 拼表。
 2026-11-06:p1(Sprite 探针)+ 五个样本共 64 帧,Web 与原生逐像素比,最大差 2~3 个灰阶(纹理采样舍入),没有一个像素差过 24。
+
+**混合模式探针 `tools/cocos/probe/cocos_blend.py`**(第 7 节的公式是不是真的):`prepare` 合成一个 Spine 4.1 骨架 —— 四种混合 ×
+{图片部件, 网格} × {不染色, slot 染成 (1, .5, .8, .6)} 共 16 行,每行一张 4 格的图(不透明 / 半透明 / 全透明 / 1/4 透明,和 Unity 的
+`AnimatorGoProbeBlend.cs` 同一套格子),走正式的 `pnpm cocos` 导进探针工程;`cocos_view.py blend` 生成场景(清屏色已知,骨架原尺寸放正中,
+没有动画时采帧组件采一帧 setup);`analyze` 按格子中心读像素和 Spine 公式比,退出码 = 对不上的行数。Android 真机:`build-android.json`
+(`platform: android`,`packages.android` 里 packageName / apiLevel / appABIs / renderBackEnd)命令行构建只生成 `build/android/proj/`
+的 gradle 工程、**不编译**,要自己 `gradlew.bat probe:assembleDebug`(JDK 17;SDK / NDK 路径填在编辑器的
+`~/.CocosCreator/profiles/v2/packages/android.json` —— 3.8.8 已从 `program.json` 迁到 android 插件自己的 profile,键是 `androidSDK.path` /
+`androidNDK.path`,填错就报「找不到 Android NDK/SDK 路径」);`adb reverse tcp:8082 tcp:8082` 让真机上的 `127.0.0.1:8082` 直通电脑上的
+collect.mjs,`adb install` 后 `adb shell am start -n com.animatorgo.probe/com.cocos.game.AppActivity`。
+⚠️ **NDK r30 的 clang 编不过 3.8.8 自带的引擎源码**(本机只有这一个 NDK):① `external/sources/json/` 和 `rapidjson/` 两份 rapidjson 的
+`GenericStringRef::operator=` 给 const 成员赋值,是硬错误 —— 探针工程 `native/engine/overrides/` 放两份打过补丁的拷贝(改成 `= delete`),
+`native/engine/android/CMakeLists.txt` 里 `include_directories(BEFORE …/overrides)` 盖住引擎的,编辑器安装目录不动;② `enoki/half.h`
+特化 `std::is_floating_point`,`-Winvalid-specialization` 默认是错误 —— 同一个 CMakeLists 加
+`add_compile_options(-Wno-invalid-specialization -Wno-enum-constexpr-conversion)`。之后 388 个编译单元全过,debug 包 65 MB。
+gradle 模板要 compileSdk 36 + build-tools 36.0.0,本机只装到 35,`proj/gradle.properties` 里改成 35 即可(native-pack-tool 重新生成时
+取 max(apiLevel, 文件里的值),不会改回去)。2026-11-06 Pixel 6a(Android 15,GLES3):混合探针 16 行 × 4 格全部和 Spine 公式对上,最大差 1。
 
 ## 10. 转不过去的(都会报出来)
 
