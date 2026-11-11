@@ -59,14 +59,16 @@ export const RUNTIME_SCRIPTS = {
   AnimatorGoSkinning: cocosUuid('animatorgo/runtime/AnimatorGoSkinning'),
   AnimatorGoClip: cocosUuid('animatorgo/runtime/AnimatorGoClip'),
   AnimatorGoMesh: cocosUuid('animatorgo/runtime/AnimatorGoMesh'),
+  AnimatorGoSortingBoundary: cocosUuid('animatorgo/runtime/AnimatorGoSortingBoundary'),
 } as const
 
 /** 目录 AnimatorGoRuntime/ 的 uuid */
 export const RUNTIME_DIR_UUID = cocosUuid('animatorgo/runtime')
 
-/** prefab 里 AnimatorGoMesh / AnimatorGoClip 组件的 `__type__` */
+/** prefab 里 AnimatorGoMesh / AnimatorGoClip / AnimatorGoSortingBoundary 组件的 `__type__` */
 export const MESH_TYPE = compressUuid(RUNTIME_SCRIPTS.AnimatorGoMesh)
 export const CLIP_TYPE = compressUuid(RUNTIME_SCRIPTS.AnimatorGoClip)
+export const BOUNDARY_TYPE = compressUuid(RUNTIME_SCRIPTS.AnimatorGoSortingBoundary)
 
 /** `.anim` 里 ComponentPath 用的类名(getComponent 按 ccclass 的名字找) */
 export const MESH_CLASS = 'AnimatorGoMesh'

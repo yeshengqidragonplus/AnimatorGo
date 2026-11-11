@@ -345,8 +345,8 @@ Unity batchmode 自检 + `angry` 三套皮肤各渲两帧肉眼看(见下)。
 路线已定(2026-09-09,见 [DECISIONS.md](DECISIONS.md)):**Spine → Unity 先做正常动画,
 VAT(GPU 顶点动画贴图)是终局、以后做。** 下面按依赖顺序:
 
-1. **Cocos 的收尾**:像素级和 Unity 的渲染工具逐帧比;多个角色重叠时 Sorting2D 全局排序会交错(不同 sorting layer 或 `cc.Mask`
-   隔开,待实测)。
+1. **Cocos 的收尾**:像素级和 Unity 的渲染工具逐帧比。
+   ~~多个角色重叠时 Sorting2D 全局排序会交错~~ 已做(2026-11-11):排序边界 `AnimatorGoSortingBoundary`,见下文
    ~~multiply / screen 的像素验证~~ 已做(2026-11-06),顺带修了染色 slot 的偏差,见下文
    ~~原生平台(JSB)的适配~~ 已做(2026-11-06),见下文
    ~~加权网格 / deform / 遮罩的脚本组件~~ 已做(2026-11-06),见下文
@@ -445,13 +445,19 @@ Spine 绘制顺序画。Cocos 2D 本身没有蒙皮,这是根上的缺口。三�
   标 `isVertexPositionInWorld`(引擎 MotionStreak 的路子),顶点色按顶点填(`_useVertexOpacity`,透明度取 `node._uiProps.opacity`)。
   用编辑器自带的原生模拟器跑命令行构出的 Windows 包验:p1 + 五个样本 64 帧,Web / 原生逐像素一致(最大差 3 个灰阶)。
   坑:模拟器 workdir 没 `config.json` 时 `waitForConnect` 未初始化,卡在等调试器,窗口「未响应」
+  (⚠️ 2026-11-11 更正:要的是**顶层**的 `{"waitForConnect": false}`;自带的那份包在 `init_cfg` 里不算数,当时拷它能跑是碰巧)
 - multiply / screen 像素验证(2026-11-06):探针 `tools/cocos/probe/cocos_blend.py` 合成 16 行 × 4 格的骨架走正式导出器,Web / 原生模拟器 /
   Pixel 6a 真机(`adb reverse` 把帧送回 collect.mjs)三处读像素和 Spine 公式比。发现 slot 染色时 multiply 差 41、screen 差 65 个灰阶 ——
   着色器把颜色的 a 乘不到 rgb;改成导出器把这些 slot 的颜色(和颜色曲线)预乘,三处 16 行全部对上(最大差 1 个灰阶)。
   坑:3.8.8 的 SDK / NDK 路径在 android 插件自己的 profile(`android.json` 的 `androidSDK.path`),不在 `program.json`;命令行构建
   android 只生成 gradle 工程不编译,要自己跑 gradlew;NDK r30 的 clang 编不过引擎自带的 rapidjson / enoki,探针工程里盖一份打过补丁的
   rapidjson + 两个 `-Wno-` 选项(COCOS.md 第 9 节)
-- 没做的:像素级和 Unity 比;多角色 Sorting2D 交错
+- 多角色排序(2026-11-11):探针 `tools/cocos/probe/cocos_overlap.py` 实测 Sorting2D 是一个 Canvas 里全局排序 —— 两只重叠的猫 8.8% 的像素
+  画错了先后,排在后面的普通 UI 条 74% 被猫盖住。引擎只在 Canvas 走完和遮罩入口两处冲排序队列,所以加了 `AnimatorGoSortingBoundary`
+  (不画东西的 UIRenderer,把自己标成遮罩入口),导出器在根节点下首尾各放一个,角色成了按层级顺序画的整体;`--isolate auto|on|off`,
+  默认 auto(本来就带脚本的骨架才加)。Web / 原生模拟器 / Pixel 6a 三处:先后全对、draw call 不变;放进真 `cc.Mask` 里自动失效、遮罩不坏。
+  零脚本的隔法是包一层反向的 2×2 真遮罩(每个角色 +2 draw call);空遮罩只在 Web 上管用。详见 COCOS.md 第 12 节
+- 没做的:像素级和 Unity 比
 
 ### 2026-10-10 并行分支合入 main
 

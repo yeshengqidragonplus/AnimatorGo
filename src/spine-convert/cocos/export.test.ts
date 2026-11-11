@@ -10,7 +10,8 @@ import { drawOrderAt, slotAttachmentsAt } from '../../spine-eval/slots.ts'
 import { slotColorAt, unpackRgba } from '../../spine-eval/color.ts'
 import { lastPerProperty } from '../../spine-format/duplicateTimelines.ts'
 import { evaluateRealCurve, realKeys, CUBIC, CONSTANT } from '../../cocos/curve.ts'
-import { RUNTIME_SCRIPTS } from '../../cocos/ids.ts'
+import { BOUNDARY_TYPE, RUNTIME_SCRIPTS } from '../../cocos/ids.ts'
+import { fromJson } from '../../spine-format/json/fromJson.ts'
 import { clipCovers, clipMesh, createClipBuffers, skinVertices, triangulate } from '../../../tools/cocos/runtime/AnimatorGoSkinning.ts'
 import { exportToCocos, type AttachmentNode } from './export.ts'
 import { loadCocosScene, parseClip } from './cocosEval.ts'
@@ -443,5 +444,55 @@ describe('Cocos 运行时的纯数学(tools/cocos/runtime/AnimatorGoSkinning.ts,
       expect(meta.uuid, name).toBe(uuid)
       expect(meta.importer).toBe('typescript')
     }
+  })
+})
+
+describe('排序边界(isolate):根节点下首尾各一个 AnimatorGoSortingBoundary,角色的部件只在自己内部排序', () => {
+  /** 一根骨骼两个 slot 的合成骨架,不依赖样本;withMesh = 第二个 slot 是网格(本来就要带脚本组件) */
+  const exportSynth = (withMesh: boolean, isolate?: 'auto' | 'on' | 'off') => {
+    const image = { width: 8, height: 8 }
+    const mesh = { type: 'mesh', path: 'img', uvs: [0, 1, 1, 1, 1, 0, 0, 0], triangles: [0, 1, 2, 0, 2, 3], vertices: [-4, -4, 4, -4, 4, 4, -4, 4], hull: 4, width: 8, height: 8 }
+    const part = fromJson({
+      skeleton: { hash: 'synth', spine: '4.1.24', images: './', audio: '' },
+      bones: [{ name: 'root' }],
+      slots: [{ name: 'a', bone: 'root', attachment: 'img' }, { name: 'b', bone: 'root', attachment: 'img' }],
+      skins: [{ name: 'default', attachments: { a: { img: image }, b: { img: withMesh ? mesh : image } } }],
+      animations: {},
+    })
+    const atlas = parseAtlas('\npage.png\nsize: 8, 8\nfilter: Linear, Linear\nimg\n  bounds: 0, 0, 8, 8\n')
+    const sources = new Map<string, Image>([['page.png', { width: 8, height: 8, data: new Uint8Array(8 * 8 * 4).fill(255) }]])
+    const result = exportToCocos(part, atlas, sources, { name: 'synth', skipImages: true, ...(isolate === undefined ? {} : { isolate }) })
+    const doc = JSON.parse(String(result.files.find((f) => f.path === 'synth.prefab')!.content)) as Record<string, unknown>[]
+    const root = doc[(doc[0]!['data'] as { __id__: number }).__id__]!
+    const children = (root['_children'] as { __id__: number }[]).map((c) => doc[c.__id__]!)
+    const isBoundary = (node: Record<string, unknown>) => (node['_components'] as { __id__: number }[]).some((c) => doc[c.__id__]!['__type__'] === BOUNDARY_TYPE)
+    return { result, children, flags: children.map(isBoundary), total: doc.filter((o) => o['__type__'] === BOUNDARY_TYPE).length }
+  }
+  const sortingIssue = (result: { issues: readonly { level: string; path: string; message: string }[] }) => result.issues.find((i) => i.path === 'sorting')!
+
+  it('auto(默认):带网格的骨架首尾各一个,夹住所有骨骼和部件', () => {
+    const { result, children, flags, total } = exportSynth(true)
+    expect(total).toBe(2)
+    expect(flags[0]).toBe(true)
+    expect(flags[flags.length - 1]).toBe(true)
+    expect(flags.slice(1, -1).every((f) => !f)).toBe(true)
+    expect([children[0]!['_name'], children[children.length - 1]!['_name']]).toEqual(['sorting-begin', 'sorting-end'])
+    expect(sortingIssue(result).level).toBe('info')
+  })
+
+  it('auto:纯图片部件的骨架不加,保持零脚本;报 info 说明没隔开、怎么隔', () => {
+    const { result, total } = exportSynth(false)
+    expect(total).toBe(0)
+    expect(result.runtime).toBe(false)
+    expect(sortingIssue(result).message).toContain('--isolate on')
+  })
+
+  it('on:纯图片部件的骨架也加,AnimatorGoRuntime/ 要跟着拷;off:带网格的也不加', () => {
+    const on = exportSynth(false, 'on')
+    expect(on.total).toBe(2)
+    expect(on.result.runtime).toBe(true)
+    const off = exportSynth(true, 'off')
+    expect(off.total).toBe(0)
+    expect(off.result.runtime).toBe(true)
   })
 })

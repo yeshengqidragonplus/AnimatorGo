@@ -1,4 +1,4 @@
-import { CLIP_TYPE, fileId, MESH_TYPE } from './ids.ts'
+import { BOUNDARY_TYPE, CLIP_TYPE, fileId, MESH_TYPE } from './ids.ts'
 
 /**
  * Cocos Creator 的资源 JSON(prefab / scene / anim 都是这一种):一个对象数组,`__type__` 是类名,
@@ -62,6 +62,8 @@ export interface NodeSpec {
   readonly scaleX?: number
   readonly scaleY?: number
   readonly active?: boolean
+  /** 插到父节点的最前面(默认接在最后)—— 层级顺序就是没挂 Sorting2D 的东西的绘制顺序 */
+  readonly first?: boolean
 }
 
 /**
@@ -108,7 +110,11 @@ export class PrefabDoc extends Doc {
     this.seedOf.set(index, path)
     const info = this.add({ __type__: 'cc.PrefabInfo', root: this.ref(1), asset: this.ref(0), fileId: fileId(`${this.name}/node/${path}`), targetOverrides: null, nestedPrefabInstanceRoots: null })
     this.objects[index]!['_prefab'] = this.ref(info)
-    if (spec.parent !== null) (this.objects[spec.parent]!['_children'] as Ref[]).push(this.ref(index))
+    if (spec.parent !== null) {
+      const siblings = this.objects[spec.parent]!['_children'] as Ref[]
+      if (spec.first === true) siblings.unshift(this.ref(index))
+      else siblings.push(this.ref(index))
+    }
     return index
   }
 
@@ -177,6 +183,20 @@ export function animation(doc: PrefabDoc, node: number, clips: readonly string[]
 }
 
 // ── AnimatorGo 的运行时组件(tools/cocos/runtime/)──
+
+/**
+ * `AnimatorGoSortingBoundary`(UIRenderer 子类,不画东西):批处理走到它就把 Sorting2D 的排序队列冲掉。
+ * 角色根节点下首尾各一个,部件只在角色内部排序(docs/COCOS.md 第 12 节)
+ */
+export function sortingBoundary(doc: PrefabDoc, node: number): number {
+  return doc.component(node, BOUNDARY_TYPE, {
+    _visFlags: 0,
+    _customMaterial: null,
+    _srcBlendFactor: BLEND.SRC_ALPHA,
+    _dstBlendFactor: BLEND.ONE_MINUS_SRC_ALPHA,
+    _color: rgba(255, 255, 255, 255),
+  })
+}
 
 /** 网格 / 遮罩共用的顶点来源:骨骼节点 + 逐顶点影响 + deform shape(布局见 AnimatorGoSkinning.ts) */
 export interface VertexSourceFields {

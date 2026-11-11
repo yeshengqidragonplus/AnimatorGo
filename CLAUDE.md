@@ -134,7 +134,7 @@ Godot 侧的验证:`tools/godot/` 的探针 / 自检 / 渲染脚本拷进一个 
 导出到 Cocos Creator 3.8(原生节点 + `cc.Animation` + `.anim`,图片部件零脚本;网格 / deform / 遮罩走自带的两个脚本组件):
 
 ```bash
-pnpm cocos <骨架文件或目录> [--out 目录] [--atlas 图集] [--skin 初始皮肤] [--dry-run]
+pnpm cocos <骨架文件或目录> [--out 目录] [--atlas 图集] [--skin 初始皮肤] [--isolate auto|on|off] [--dry-run]
 ```
 
 每个骨架一个目录(prefab + 每条动画一个 `.anim` + `images/` 每个区域一张 PNG + 自动图集),整个拷进工程 `assets/` 就能用。
@@ -149,14 +149,19 @@ Spine 的像素 = Cocos 的单位、Y 朝上、角度逆时针,不用换算。�
 曲线:`cc.RealCurve` 开了权重后控制点是绝对的,Spine 贝塞尔逐点还原;引擎按 1e-6 秒认同一时刻的键。图的两个子资源 id 固定
 `@6c48a` / `@f9941`,别的子资源(glTF 网格等)的 id 是按名字算的哈希、没找到算法。剪辑名 = 文件名。**multiply / screen**:贴图用预乘副本、
 **slot 颜色(含颜色曲线)也预乘**,混合因子取 Spine 的 —— 着色器把颜色的 a 乘不到 rgb,不预乘染色的部件差 41~65 个灰阶;探针
-`tools/cocos/probe/cocos_blend.py` 在 Web / 原生模拟器 / Android 真机上按公式验过。详见 [docs/COCOS.md](docs/COCOS.md)。
+`tools/cocos/probe/cocos_blend.py` 在 Web / 原生模拟器 / Android 真机上按公式验过。⚠️ **Sorting2D 是一个 Canvas 里全局排序的**:
+重叠的角色部件交错、排在角色后面的普通 UI 被盖住(实测)。根节点下首尾各放一个 `AnimatorGoSortingBoundary`(不画东西的 UIRenderer,
+把自己标成遮罩入口让批处理冲掉排序队列,Web 看 `stencilStage`、原生看 `maskMode`)把角色隔成一个按层级顺序画的整体;`--isolate` 默认
+auto = 本来就带脚本组件的骨架才加(纯图片部件的保持零脚本);放进 `cc.Mask` 里自动失效(不然会把外层遮罩栈弹掉)。
+详见 [docs/COCOS.md](docs/COCOS.md)。
 
 Cocos 侧的验证:本机编辑器 `C:/ProgramData/cocos/editors/Creator/3.8.8/CocosCreator.exe`(引擎源码在它的
 `resources/resources/3d/engine/`,写法一律照源码),`--project <工程> --build "configPath=<json>"` 命令行构建 web 版,
 `.claude/launch.json` 的 `cocos-probe` 起静态服务在浏览器面板里看,`cocos-collect`(`tools/cocos/collect.mjs`)收页面 POST 过来的帧,
 探针工程的生成脚本在 `tools/cocos/probe/`。原生用编辑器自带的模拟器 `engine/native/simulator/Release/SimulatorApp-Win32.exe
 -workdir <build/windows/data>` 跑命令行构出来的 Windows 包(没 VS 时 cmake 那步报错,`data/` 已经齐了;⚠️ workdir 里要放一份
-`config.json`,不然 `waitForConnect` 没初始化、卡在等调试器);两边都用 `AgcCapture.ts` 渲到 RenderTexture 读像素交给
+`config.json`,内容 `{"waitForConnect": false}`、键在顶层 —— 别拷模拟器自带的那份,它包在 `init_cfg` 里解析器不认,
+标志是随机内存、时不时卡在等调试器);两边都用 `AgcCapture.ts` 渲到 RenderTexture 读像素交给
 collect.mjs,逐帧比;Android 真机:`build-android.json` 命令行构建只生成 gradle 工程,自己 `gradlew.bat probe:assembleDebug`(JDK 17,SDK / NDK
 路径在 `~/.CocosCreator/profiles/v2/packages/android.json`),`adb reverse tcp:8082 tcp:8082` 把帧送回电脑。⚠️ 浏览器面板藏着时页面的 rAF 不走,引擎初始化卡在等第一帧 —— 打开构建目录旁的
 `probe.html`(把 `requestAnimationFrame` 换成 `setTimeout` 再加载 `index.js`);探针场景的相机要清颜色(`_clearFlags=7`),不然

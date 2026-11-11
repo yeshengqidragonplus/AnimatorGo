@@ -59,6 +59,7 @@ AnimatorGoRuntime/              ← 有网格 / 遮罩的骨架才需要,输出�
 
 ```
 <名字>                         cc.UITransform、cc.Animation
+  sorting-begin                排序边界 AnimatorGoSortingBoundary(第 12 节),根节点下第一个;带脚本组件的骨架默认有
   <骨骼>                       普通节点:position / eulerAngles.z / scale = Spine 的 setup 值
     <骨骼>…
       <slot>[__<键名>][ #帧]    图片部件:cc.UITransform + cc.Sprite + cc.Sorting2D(sortingOrder = slot 下标)
@@ -66,6 +67,7 @@ AnimatorGoRuntime/              ← 有网格 / 遮罩的骨架才需要,输出�
       <slot>[__<键名>]          遮罩:AnimatorGoClip
       <slot>__<键名> (<皮肤>)   具名皮肤的部件外面包一层,皮肤开关打在它的 active 上(第 6 节)
         <slot>__<键名>
+  sorting-end                  排序边界,根节点下最后一个
 ```
 
 写法照 3.8.8 编辑器自己写出的文件(`editor/assets/default_prefab/ui/Canvas.prefab`、`Button.prefab`):对象数组,
@@ -198,8 +200,10 @@ MX2_cat 各两条动画四个时刻,网格、deform、遮罩都对;组件关掉�
 `build-windows.json`(`platform: windows`,`includeModules` 去掉 `gfx-*`)命令行构建:没有 VS 时 cmake 那步报错、退出码 34,
 但 `build/windows/data/`(`main.js`、`src/`、`assets/`、`jsb-adapter/`)已经齐了,模拟器直接跑它:
 `SimulatorApp-Win32.exe -workdir <…>/build/windows/data -entry main.js -resolution 960x640 -write-debug-log <日志路径>`。
-⚠️ **workdir 里要放一份 `config.json`**(拷 `native/tools/simulator/config.json`):模拟器找不到它时 `waitForConnect` 没初始化,
-实测卡在等调试器连接 —— 窗口「未响应」、CPU 时间 0、什么都不画。采帧两边同一套:`tools/cocos/probe/AgcCapture.ts`(`cocos_view.py`
+⚠️ **workdir 里要放一份 `config.json`,内容就一行 `{"waitForConnect": false}`(键在顶层)**:模拟器的 `ConfigParser` 构造时不初始化
+`_isWaitForConnect`,只有读到**顶层**的 `waitForConnect` 才赋值,没赋值就是一块随机内存,为真时卡在等调试器连接 —— 窗口「未响应」、
+CPU 时间不到 1 秒、什么都不画。⚠️ 别拷 `native/tools/simulator/config.json`:它把这些键包在 `init_cfg` 里,解析器不认,等于没设 ——
+2026-11-06 拷的就是它,当天碰巧能跑,2026-11-11 连着卡死才查到(换成顶层键后连跑 3 次,每次 8 秒走完 56 帧)。采帧两边同一套:`tools/cocos/probe/AgcCapture.ts`(`cocos_view.py`
 拷进工程、挂在每个场景的 Canvas 上)把相机渲到 RenderTexture,每条剪辑按四个时刻定格后 `readPixels` 把裸像素 POST 给 `collect.mjs`
 (它编成 PNG;GL 读出来是从下往上的,`--flip-web` / `--flip-jsb` 默认都翻),场景按 `next` 串起来,最后发 `all_done.txt`。
 `sheet.py` 认 `AGC_RENDERS` / `AGC_SHEET_OUT` 两个环境变量,分别对 `renders/web` 和 `renders/jsb` 拼表。
@@ -222,6 +226,12 @@ collect.mjs,`adb install` 后 `adb shell am start -n com.animatorgo.probe/com.co
 gradle 模板要 compileSdk 36 + build-tools 36.0.0,本机只装到 35,`proj/gradle.properties` 里改成 35 即可(native-pack-tool 重新生成时
 取 max(apiLevel, 文件里的值),不会改回去)。2026-11-06 Pixel 6a(Android 15,GLES3):混合探针 16 行 × 4 格全部和 Spine 公式对上,最大差 1。
 
+**多角色排序探针 `tools/cocos/probe/cocos_overlap.py`**(第 12 节):同一个骨架放两份错开 100 像素,再加一条不挂 Sorting2D 的实心条,
+七个变体(不隔 / 排序边界 / 空遮罩 / 真遮罩 / 放进遮罩里 / 单只 ×2)各一个场景,`cocos_view.py overlap_<变体>…` 串起来。`analyze` 报三个数:
+后一只该压住前一只的像素有多少不对、实心条里有多少不是它的颜色、遮罩外漏了多少。`AgcCapture` 顺带把每帧的 draw call 数
+(`director.root.device.numDrawCalls`,画完那一刻读)报给 `collect.mjs`,记在帧目录的 `drawcalls.txt`;场景里有几个 `cc.Animation`
+的,同名剪辑一起定格。⚠️ 浏览器面板藏着时 `probe.html` 的定时器被限到 1 秒一次,56 帧要等 4 分钟左右。
+
 ## 10. 转不过去的(都会报出来)
 
 - IK / transform / path 约束 —— 没有对应物
@@ -229,8 +239,7 @@ gradle 模板要 compileSdk 36 + build-tools 36.0.0,本机只装到 35,`proj/gra
 - 斜切、非默认继承模式 —— 节点没有,报近似
 - 事件 —— 报 loss
 
-⚠️ 多个角色重叠时:`Sorting2D` 在同一个 sorting layer 里全局排序,两个角色的部件会按 slot 下标交错(Unity 的 sortingOrder 同理)。
-要隔开得用不同的 sorting layer,或者给角色根节点加一个 `cc.Mask`(mask 边界会冲掉排序队列,实测待做)。
+⚠️ 多个角色重叠、角色和同一个 Canvas 里别的 UI 谁先谁后:`Sorting2D` 是全局排序,不隔开会交错 / 盖住后面的 UI —— 见第 12 节(排序边界)。
 
 ## 11. 网格、deform、遮罩:`AnimatorGoMesh` / `AnimatorGoClip`(2026-11-06)
 
@@ -267,3 +276,44 @@ Spine 曲线,混出来 `(1−p)·δₖ + p·δₖ₊₁` 正是 Spine 的插值�
 之前或 endSlot 不在遮罩后面)挑正盖着自己的那个(几个都盖着取先画的),用 Sutherland–Hodgman 把每个三角形对遮罩的每个三角形裁
 —— 和 Spine 的 SkeletonClipping 同一个算法。谁可能被遮是导出时按 setup 和所有绘制顺序关键帧算的,这些 slot 的图片部件也改走
 AnimatorGoMesh(Sprite 裁不了)。没用 `cc.Mask`:它的边界会冲掉 Sorting2D 的排序队列,范围也没法按绘制顺序动画走。
+
+## 12. 多个角色、和别的 UI 的先后:排序边界 `AnimatorGoSortingBoundary`(2026-11-11)
+
+**问题(实测)**:`Sorting2D` 不是「角色内部」的排序。2D 批处理(Web 是 `batcher-2d.ts` 的 walk,原生是 `Batcher2d.cpp`)把一个 Canvas
+里走到的渲染器全记进一个队列,最后按 priority(sorting layer + sortingOrder)稳定排序;没挂 Sorting2D 的渲染器 priority 相当于
+sortingOrder 0。所以导出的角色放进真实场景有两个毛病:
+
+1. **两个角色重叠,部件按 slot 下标交错** —— 层级里靠后的那只本该整只压住前一只
+2. **排在角色后面的普通 UI 被角色盖住** —— slot 下标 ≥ 1 的部件全排在 sortingOrder 0 之后,HUD、弹窗只要和角色在同一个 Canvas、
+   自己没挂 Sorting2D、也不在 `cc.Mask` 里,就会被压在角色下面
+
+引擎只在两处冲这个队列:每个 `RenderRoot2D`(Canvas)走完;碰到**遮罩的入口渲染器**(走到它冲一次、走完它的子树再冲一次)——
+Web 看 `stencilStage === ENTER_LEVEL`,原生看 RenderEntity 的 `maskMode`。没有 Unity 的 Sorting Group 那样的东西。
+
+**做法**:`tools/cocos/runtime/AnimatorGoSortingBoundary.ts`,一个不画东西的 `UIRenderer`:把自己标成遮罩入口(两个标志都设),
+但没有顶点、不提交任何东西,模板缓冲和遮罩栈都不动,只剩「走到它冲一次队列」。导出器在根节点下放两个 —— `sorting-begin`(第一个子节点)
+和 `sorting-end`(最后一个),夹住全部骨骼和部件:前面的东西在 begin 冲掉,角色自己的部件在 end 冲掉(这一批只有它自己,按 sortingOrder 排)。
+角色就成了一个按层级顺序画的整体,和 `sp.Skeleton` 一样。没有 GPU 开销,探针里 draw call 数不变;代价是角色前后各断一次合批。
+
+`pnpm cocos … --isolate auto|on|off`,默认 `auto`:**骨架本来就要带脚本组件(有网格 / 遮罩)才加**,纯图片部件的骨架保持零脚本
+(转换时报一条 info:没隔开、怎么隔);`on` 一律加(`AnimatorGoRuntime/` 跟着拷),`off` 不加。
+
+实测(2026-11-11,探针 `tools/cocos/probe/cocos_overlap.py`:MX2_cat 放两份错开 100 像素 + 一条不挂 Sorting2D 的实心条,两条动画各
+4 个时刻;数字是「不对的像素」占比,Web / 原生模拟器 / Pixel 6a 三处一样的只写一个):
+
+| 变体 | 后一只压住前一只 | 实心条在最上面 | draw call |
+|---|---|---|---|
+| 不隔(`--isolate off`) | 8.82% 不对 | 74.46% 被猫盖住 | 3 |
+| **排序边界** | 0.48%(轮廓那圈抗锯齿像素) | 0 | 3 |
+| 真的 `cc.Mask`(GRAPHICS_RECT、反向、2×2) | 0.49% | 0 | 7 |
+| 空的 `cc.Mask`(GRAPHICS_STENCIL、反向、不画) | Web 0.48% / **原生 8.82%** | Web 0 / **原生 74.46%** | 3 |
+| 带边界的两只 + 实心条放进一个真的矩形 `cc.Mask` | (边界自己失效,回到交错) | | 遮罩外漏出 0 像素 |
+
+- ⚠️ **放进 `cc.Mask`(ScrollView 等)里面不生效**:引擎在遮罩入口渲染器走完后、遮罩栈非空就弹一层,假入口会把外面那层真遮罩提前弹掉
+  (排在后面的兄弟节点就不被遮了)。所以组件每帧看一眼祖先,有遮罩入口就退回普通的空渲染器 —— 角色照常画、遮罩不坏,只是回到全局排序
+- ⚠️ 带边界的角色别挂到另一个角色的骨骼下面:里面的边界会把外面那个角色的排序队列切成两段
+- 依赖引擎内部行为(3.8.8 的 walk 在哪儿冲队列、拿什么认遮罩入口),升级引擎后先跑探针
+- **零脚本的隔法**(纯图片部件的骨架,或者要在 `cc.Mask` 里面隔开):给角色包一层 `cc.Mask` —— Type 选 GRAPHICS_RECT、勾 Inverted、
+  节点的 UITransform 设 2×2(反向遮罩只挖掉这 2×2 像素)。真遮罩,嵌在别的遮罩里也对,每个角色多 2 个 draw call + 一次全屏的模板清除
+  (实测两只猫 3 → 7)。⚠️ 别用空的 GRAPHICS_STENCIL 遮罩:Web 上能隔(没东西画就不进模板,等于一个免费的边界),原生隔不开 ——
+  Graphics 没画东西时 RenderEntity 是 disabled,C++ 的 walk 直接跳过它

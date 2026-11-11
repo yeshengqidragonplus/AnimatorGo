@@ -12,7 +12,7 @@ import type { ConversionIssue } from '../spine-convert/types.ts'
  * Spine → Cocos Creator 3.8 的命令行入口。
  *
  * ```
- * pnpm cocos <骨架文件或目录> [--out 目录] [--atlas 图集] [--skin 初始皮肤] [--dry-run]
+ * pnpm cocos <骨架文件或目录> [--out 目录] [--atlas 图集] [--skin 初始皮肤] [--isolate auto|on|off] [--dry-run]
  * ```
  *
  * 每个骨架一个目录(带 `.meta`):`<名字>.prefab`、每条动画一个 `.anim`、`images/` 里每个图集区域一张 PNG + 自动图集。
@@ -28,6 +28,8 @@ interface Options {
   readonly atlas: string | null
   /** 初始皮肤;null = 默认皮肤。所有皮肤都会导出 */
   readonly skin: string | null
+  /** 排序边界(角色的部件只在自己内部排序):auto = 本来就要带脚本组件的骨架才加 */
+  readonly isolate: 'auto' | 'on' | 'off'
 }
 
 function parseArgs(argv: readonly string[]): Options | string {
@@ -53,6 +55,8 @@ function parseArgs(argv: readonly string[]): Options | string {
   if (!existsSync(input)) return `路径不存在:${input}`
   const atlas = flags.get('atlas') ?? null
   if (atlas !== null && !existsSync(atlas)) return `图集不存在:${atlas}`
+  const isolate = flags.get('isolate') ?? 'auto'
+  if (isolate !== 'auto' && isolate !== 'on' && isolate !== 'off') return `--isolate 只能是 auto / on / off,给的是 ${isolate}`
   const resolved = resolve(input)
   const base = statSync(resolved).isDirectory() ? resolved : dirname(resolved)
   return {
@@ -61,6 +65,7 @@ function parseArgs(argv: readonly string[]): Options | string {
     dryRun: flags.has('dry-run'),
     atlas: atlas === null ? null : resolve(atlas),
     skin: flags.get('skin') ?? null,
+    isolate,
   }
 }
 
@@ -104,7 +109,7 @@ function writeIfChanged(target: string, content: string | Uint8Array): void {
 function main(): void {
   const parsed = parseArgs(process.argv.slice(2))
   if (typeof parsed === 'string') {
-    console.error(`✗ ${parsed}\n\n用法:pnpm cocos <骨架文件或目录> [--out 目录] [--atlas 图集] [--skin 初始皮肤] [--dry-run]`)
+    console.error(`✗ ${parsed}\n\n用法:pnpm cocos <骨架文件或目录> [--out 目录] [--atlas 图集] [--skin 初始皮肤] [--isolate auto|on|off] [--dry-run]`)
     process.exitCode = 1
     return
   }
@@ -155,14 +160,14 @@ function main(): void {
       const { atlas, sources } = loadAtlas(found.path)
 
       const dir = join(parsed.out, name)
-      const result = exportToCocos(part, atlas, sources, { name, skipImages: parsed.dryRun, ...(parsed.skin === null ? {} : { skin: parsed.skin }) })
+      const result = exportToCocos(part, atlas, sources, { name, skipImages: parsed.dryRun, isolate: parsed.isolate, ...(parsed.skin === null ? {} : { skin: parsed.skin }) })
       if (!parsed.dryRun) {
         mkdirSync(join(dir, 'images'), { recursive: true })
         writeIfChanged(`${dir}.meta`, directoryMeta(cocosUuid(`${name}/dir`)))
         for (const out of result.files) writeIfChanged(join(dir, out.path), out.content)
         if (result.runtime && !runtimeInstalled) {
           runtimeInstalled = true
-          console.log(`    ℹ 运行时脚本已拷到 ${relative(parsed.out, installRuntime(parsed.out)) || '.'}/(AnimatorGoMesh / AnimatorGoClip),整个目录一起拷进工程`)
+          console.log(`    ℹ 运行时脚本已拷到 ${relative(parsed.out, installRuntime(parsed.out)) || '.'}/(AnimatorGoMesh / AnimatorGoClip / AnimatorGoSortingBoundary),整个目录一起拷进工程`)
         }
       }
       for (const issue of result.issues) counts[issue.level] = (counts[issue.level] ?? 0) + 1

@@ -5,11 +5,11 @@
 // 两种 body:
 //   - 现成的 PNG(浏览器里 canvas.toDataURL 转的):`POST /save?name=x.png`,原样落盘
 //   - RenderTexture.readPixels 读出来的 RGBA 裸像素(tools/cocos/probe/AgcCapture.ts,Web 和原生都走这个):
-//     `POST /save?name=x.png&w=960&h=640&plat=web|jsb`,这里编成 PNG。GL 读出来的像素是从下往上的,
-//     按 --flip-web / --flip-jsb 决定要不要上下翻(默认都翻)
+//     `POST /save?name=x.png&w=960&h=640&plat=web|jsb[&dc=<draw call 数>]`,这里编成 PNG。GL 读出来的像素是从下往上的,
+//     按 --flip-web / --flip-jsb 决定要不要上下翻(默认都翻)。带 dc 的顺手记一行到 drawcalls.txt(`<plat> <文件名> <数>`)
 // 跨域要带 CORS 头(页面在别的端口上);浏览器会先发 OPTIONS。
 import { createServer } from 'node:http'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { deflateSync } from 'node:zlib'
 
@@ -80,6 +80,8 @@ createServer((req, res) => {
       if (body.length !== w * h * 4) { res.writeHead(400); res.end(`像素数对不上:${body.length} != ${w}x${h}x4`); return }
       body = encodePng(w, h, body, flip[plat] ?? true)
       note = ` (${plat} 裸像素 → png)`
+      const dc = url.searchParams.get('dc')
+      if (dc !== null) appendFileSync(join(dir, 'drawcalls.txt'), `${plat} ${name} ${dc}\n`)
     }
     writeFileSync(target, body)
     res.writeHead(200, { 'Content-Type': 'text/plain' })

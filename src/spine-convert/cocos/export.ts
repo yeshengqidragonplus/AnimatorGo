@@ -14,7 +14,7 @@ import { sequenceCycle, sequenceFrameAt, sequenceRegionName, sequenceSteps, type
 import { slotColorAt, unpackRgba, type Rgba } from '../../spine-eval/color.ts'
 import { IssueCollector, type ConversionIssue } from '../types.ts'
 import { CLIP_CLASS, cocosUuid, MESH_CLASS, spriteFrameUuid } from '../../cocos/ids.ts'
-import { animation, BLEND, clipComponent, meshRenderer, PrefabDoc, sorting2D, sprite, uiTransform } from '../../cocos/json.ts'
+import { animation, BLEND, clipComponent, meshRenderer, PrefabDoc, sorting2D, sortingBoundary, sprite, uiTransform } from '../../cocos/json.ts'
 import { CONSTANT, realKeys, type RealKey, type Segment } from '../../cocos/curve.ts'
 import { clipJson, type PathStep, type Track } from '../../cocos/clip.ts'
 import { animationClipMeta, AUTO_ATLAS_CONTENT, autoAtlasMeta, directoryMeta, imageMeta, prefabMeta } from '../../cocos/meta.ts'
@@ -39,6 +39,9 @@ import { animationClipMeta, AUTO_ATLAS_CONTENT, autoAtlasMeta, directoryMeta, im
  *   遮罩范围里的图片部件也改走 AnimatorGoMesh(Sprite 裁不了)
  *
  * ⚠️ 挂在骨骼下的部件只能靠 `cc.Sorting2D` 按 Spine 的绘制顺序画(不然按层级顺序),工程要开 `sorting-2d` 功能。
+ * ⚠️ Sorting2D 在同一个 Canvas 里全局排序:角色和别的角色重叠时部件会交错,排在它后面、没挂 Sorting2D 的 UI 会被它盖住。
+ *   根节点下首尾各放一个 `AnimatorGoSortingBoundary`(不画东西的脚本组件,批处理走到它就冲掉排序队列)把角色隔成一个整体 ——
+ *   `isolate` 选项:默认 auto(已经要带脚本组件的骨架才加,纯图片部件的骨架保持零脚本),见 docs/COCOS.md 第 12 节
  */
 
 export interface CocosExportOptions {
@@ -47,6 +50,11 @@ export interface CocosExportOptions {
   readonly skin?: string
   /** 跳过 PNG 编码(只验结构时省时间) */
   readonly skipImages?: boolean
+  /**
+   * 排序边界(`AnimatorGoSortingBoundary`,根节点下首尾各一个):角色的部件只在自己内部排序,整体按层级顺序画。
+   * `auto`(默认)= 骨架本来就要带脚本组件(有网格 / 遮罩)才加;`on` = 一律加(纯图片部件的骨架也带上脚本);`off` = 不加
+   */
+  readonly isolate?: 'auto' | 'on' | 'off'
 }
 
 export interface CocosFile {
@@ -69,7 +77,7 @@ export interface CocosExportResult {
   readonly images: ReadonlyMap<string, CocosImage>
   /** 每个画得出来的 attachment 对应的节点(端到端测试用) */
   readonly attachments: readonly AttachmentNode[]
-  /** 用到了脚本组件(网格 / 遮罩):AnimatorGoRuntime/ 要一起拷进工程 */
+  /** 用到了脚本组件(网格 / 遮罩 / 排序边界):AnimatorGoRuntime/ 要一起拷进工程 */
   readonly runtime: boolean
 }
 
@@ -666,8 +674,23 @@ export function exportToCocos(input: SkeletonPart, atlas: Atlas, sources: Readon
   }
   // 可能被遮的网格认识全部遮罩,运行时按绘制顺序挑正盖着自己的那个
   for (const comp of meshComps.values()) doc.objects[comp]!['clips'] = clipComps.map((c) => doc.ref(c))
-  const runtime = stats.meshes + stats.quads + stats.clips > 0
-  if (runtime) {
+  const scripted = stats.meshes + stats.quads + stats.clips > 0
+  // ── 排序边界:根节点下首尾各一个,夹住所有部件。auto = 本来就要带脚本的骨架才加,纯图片部件的保持零脚本 ──
+  const isolate = options.isolate === 'on' || (options.isolate !== 'off' && scripted)
+  if (isolate) {
+    for (const first of [true, false]) {
+      const node = doc.node({ name: names.claim(root, first ? 'sorting-begin' : 'sorting-end'), parent: root, first })
+      uiTransform(doc, node, 0, 0, 0.5, 0.5)
+      sortingBoundary(doc, node)
+    }
+    issues.add('info', 'sorting', '根节点下首尾各一个 AnimatorGoSortingBoundary(脚本组件,不画东西):这个角色的部件只在自己内部按 sortingOrder 排,'
+      + '整体按层级顺序画 —— 不和别的角色交错、不盖住排在后面的 UI。放进 cc.Mask(ScrollView 等)里面时不生效')
+  } else {
+    issues.add('info', 'sorting', '没加排序边界:Sorting2D 在同一个 Canvas 里全局排序,这个角色和别的角色重叠时部件会交错,'
+      + '排在它后面、没挂 Sorting2D 的 UI 会被它盖住。要隔开:导出时加 --isolate on(带一个脚本组件),或在引擎里给它包一层反向的空 cc.Mask')
+  }
+  const runtime = scripted || isolate
+  if (scripted) {
     issues.add('info', 'runtime', `${stats.meshes} 个网格(加权 ${stats.weighted}、deform ${stats.deformed})走 AnimatorGoMesh(CPU 蒙皮的脚本组件)`
       + (stats.clips > 0 ? `,${stats.clips} 个遮罩走 AnimatorGoClip` : '')
       + (stats.quads > 0 ? `,遮罩范围里的 ${stats.quads} 个图片部件也改走 AnimatorGoMesh(只有它会被裁)` : '')
