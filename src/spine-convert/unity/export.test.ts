@@ -21,6 +21,14 @@ import { clipDeformOf, clipGroups, clipPolygonAt } from '../clipping.ts'
 import { IssueCollector } from '../types.ts'
 import { BLEND_FACTORS, BLEND_SHADER_FILES, BLEND_SHADER_GUIDS, MASKED_MESH_SHADER_FILE, MASKED_MESH_SHADER_GUID, type SpineBlend } from '../../unity/writeMaterial.ts'
 import { SPRITE_MATERIALS, type RenderPipeline } from '../../unity/writePrefab.ts'
+import { prepareForEngine } from '../prepare.ts'
+
+/**
+ * 参照用的骨架 = 导出器实际导出的那份:约束烘成关键帧、3.8 的旋转展开成连续角度(spine-convert/prepare.ts)。
+ * 烘得对不对由 prepare.test.ts / constraints.oracle.test.ts 管;导出器拿到它自己再做一遍是空操作。
+ */
+const loadPart = (file: string) => prepareForEngine(readSkeletonPart(new Uint8Array(readFileSync(file))), new IssueCollector())
+
 
 /**
  * Spine → Unity 的**端到端校验**。
@@ -405,7 +413,7 @@ function checkBlendMaterials(part: SkeletonPart, files: readonly UnityFile[], pr
 // 别的用例全被盖住。跳过的 suite 不跑 beforeAll。
 
 function exportCat() {
-  const part = readSkeletonPart(new Uint8Array(readFileSync(SKELETON)))
+  const part = loadPart(SKELETON)
   const atlas = parseAtlas(readFileSync(ATLAS, 'utf8'))
   const sources = new Map<string, Image>([['MX2_cat.png', decodePng(new Uint8Array(readFileSync(PAGE)))]])
   const result = exportToUnity(part, atlas, sources, { name: 'MX2_cat', pixelsPerUnit: 100, renderPipeline: 'urp' })
@@ -980,7 +988,7 @@ describe.skipIf(!hasAssets)('Spine → Unity 端到端', () => {
     const page38 = 'res/spine/3.8/MX2_cat.png'
     if (![skel38, atlas38, page38].every(existsSync)) return
 
-    const part38 = readSkeletonPart(new Uint8Array(readFileSync(skel38)))
+    const part38 = loadPart(skel38)
     const out = exportToUnity(
       part38,
       parseAtlas(readFileSync(atlas38, 'utf8')),
@@ -1076,7 +1084,7 @@ const MC2_BRW = 'E:/UnityProject/MergeCooking2/MergeCooking2/Assets/Export/Spine
  */
 function loadBrw() {
   const dir = MC2_BRW.slice(0, MC2_BRW.lastIndexOf('/'))
-  const part = readSkeletonPart(new Uint8Array(readFileSync(MC2_BRW)))
+  const part = loadPart(MC2_BRW)
   const atlas = parseAtlas(readFileSync(`${dir}/blackrichwoman.atlas.txt`, 'utf8'))
   const sources = new Map<string, Image>()
   for (const page of atlas.pages) sources.set(page.name, decodePng(new Uint8Array(readFileSync(`${dir}/${page.name}`))))
@@ -1268,7 +1276,7 @@ const MC2_CUSTOMER = 'E:/UnityProject/MergeCooking2/MergeCooking2/Assets/Export/
  */
 function exportCustomer() {
   const dir = MC2_CUSTOMER.slice(0, MC2_CUSTOMER.lastIndexOf('/'))
-  const part = readSkeletonPart(new Uint8Array(readFileSync(MC2_CUSTOMER)))
+  const part = loadPart(MC2_CUSTOMER)
   const atlas = parseAtlas(readFileSync(`${dir}/customer_1.atlas.txt`, 'utf8'))
   const sources = new Map<string, Image>()
   for (const page of atlas.pages) sources.set(page.name, decodePng(new Uint8Array(readFileSync(`${dir}/${page.name}`))))
@@ -1397,7 +1405,7 @@ const MC2_FEMALE = 'E:/UnityProject/MergeCooking2/MergeCooking2/Assets/Export/Sp
 
 function exportFemale() {
   const dir = MC2_FEMALE.slice(0, MC2_FEMALE.lastIndexOf('/'))
-  const part = readSkeletonPart(new Uint8Array(readFileSync(MC2_FEMALE)))
+  const part = loadPart(MC2_FEMALE)
   const atlas = parseAtlas(readFileSync(`${dir}/Female staff.atlas.txt`, 'utf8'))
   const sources = new Map<string, Image>()
   for (const page of atlas.pages) sources.set(page.name, decodePng(new Uint8Array(readFileSync(`${dir}/${page.name}`))))
@@ -1556,7 +1564,7 @@ const SEQUENCE_SAMPLES = [
 
 function exportSequenceSample(file: string, base: string) {
   const dir = file.slice(0, file.lastIndexOf('/'))
-  const part = readSkeletonPart(new Uint8Array(readFileSync(file)))
+  const part = loadPart(file)
   const atlas = parseAtlas(readFileSync(`${dir}/${base}.atlas.txt`, 'utf8'))
   const sources = new Map<string, Image>()
   for (const page of atlas.pages) sources.set(page.name, decodePng(new Uint8Array(readFileSync(`${dir}/${page.name}`))))
@@ -1663,10 +1671,13 @@ for (const file of SEQUENCE_SAMPLES) {
  * 两种蒙皮质量各验一遍:
  * - `auto`(Unity 用完整权重):只验绑定本身。实测最大 0.47 像素(wave,deform 帧间),其余 ≤ 0.04
  * - `bone4`(默认):这几个网格都有顶点超过 4 根骨骼,另外验截断拟合(挑留哪 4 根 + 拟合局部坐标)。
- *   不拟合时 female_lead 的 nvzhu_st1 差 10.9 像素,拟合后 1.1
+ *   不拟合时 female_lead 的 nvzhu_st1 差 10.9 像素,拟合后 1.1。
+ *   ⚠️ wave 单独放宽到 10 像素:它的十根骨骼是 path 约束摆的,烘成关键帧以后骨骼之间真的在相对运动(以前约束没转,
+ *   十根骨骼一起平移,截成 4 根不亏),每顶点最多 8 根截成 4 根,导出器自己报的最大偏差是 8.8 像素
  */
 const MC2_ROOT = 'E:/UnityProject/MergeCooking2/MergeCooking2/Assets/Export/Spine/NewSpine'
 const BIND_SAMPLES = ['MapCharacters/female_lead/female_lead', 'MapCharacters/Oldwoman_sit/Oldwoman_sit', 'wave/wave', 'PetMerge/checkerboard_cat']
+const BONE4_TOLERANCE: Record<string, number> = { 'wave/wave': 10 }
 for (const rel of BIND_SAMPLES) {
   const skel = `${MC2_ROOT}/${rel}.skel.bytes`
   const atlasPath = `${MC2_ROOT}/${rel}.atlas.txt`
@@ -1674,8 +1685,9 @@ for (const rel of BIND_SAMPLES) {
     it.each([
       ['auto', 1],
       ['bone4', 1.5],
-    ] as const)('⭐ 每个 SkinnedMeshRenderer 网格 30 fps 逐帧,按 Unity 的规则算出的顶点与 Spine 一致(蒙皮质量 %s,差 < %s 像素)', (skinQuality, tolerance) => {
-      const part = readSkeletonPart(new Uint8Array(readFileSync(skel)))
+    ] as const)('⭐ 每个 SkinnedMeshRenderer 网格 30 fps 逐帧,按 Unity 的规则算出的顶点与 Spine 一致(蒙皮质量 %s,差 < %s 像素)', (skinQuality, usual) => {
+      const tolerance = skinQuality === 'bone4' ? BONE4_TOLERANCE[rel] ?? usual : usual
+      const part = loadPart(skel)
       const atlas = parseAtlas(readFileSync(atlasPath, 'utf8'))
       const dir = atlasPath.slice(0, atlasPath.lastIndexOf('/'))
       const sources = new Map<string, Image>(atlas.pages.map((p) => [p.name, decodePng(new Uint8Array(readFileSync(`${dir}/${p.name}`)))]))
@@ -1746,7 +1758,7 @@ const CLIP_SAMPLES = [
 
 function exportClipSample(stem: string) {
   const dir = stem.slice(0, stem.lastIndexOf('/'))
-  const part = readSkeletonPart(new Uint8Array(readFileSync(`${stem}.skel.bytes`)))
+  const part = loadPart(`${stem}.skel.bytes`)
   const atlas = parseAtlas(readFileSync(`${stem}.atlas.txt`, 'utf8'))
   const sources = new Map<string, Image>()
   for (const page of atlas.pages) sources.set(page.name, decodePng(new Uint8Array(readFileSync(`${dir}/${page.name}`))))
@@ -1892,7 +1904,7 @@ const BLEND_SAMPLES = [
 
 /** 读一个混合模式样本,URP / 内置各导一遍;blended 是画得出东西、混合模式不是 normal 的 slot */
 function exportBlendSample(stem: string) {
-  const part = readSkeletonPart(new Uint8Array(readFileSync(`${stem}.skel.bytes`)))
+  const part = loadPart(`${stem}.skel.bytes`)
   const atlas = parseAtlas(readFileSync(`${stem}.atlas.txt`, 'utf8'))
   const dir = stem.slice(0, stem.lastIndexOf('/'))
   const sources = new Map<string, Image>()
@@ -2086,7 +2098,7 @@ for (const { rel, nodes } of ATTACHMENT_COLOR_SAMPLES) {
   const atlasPath = `E:/UnityProject/MergeCooking2/MergeCooking2/Assets/Export/${rel}.atlas.txt`
   describe.skipIf(!existsSync(skel) || !existsSync(atlasPath))(`attachment 颜色(MergeCooking2 本地样本 ${rel.replace(/^.*\//, '')})`, () => {
     it('⭐ 带颜色的件:每个时刻 Unity 画出来的颜色 = slot 颜色 × attachment 颜色', () => {
-      const part = readSkeletonPart(new Uint8Array(readFileSync(skel)))
+      const part = loadPart(skel)
       const atlas = parseAtlas(readFileSync(atlasPath, 'utf8'))
       const dir = atlasPath.slice(0, atlasPath.lastIndexOf('/'))
       const sources = new Map<string, Image>(atlas.pages.map((p) => [p.name, decodePng(new Uint8Array(readFileSync(`${dir}/${p.name}`)))]))

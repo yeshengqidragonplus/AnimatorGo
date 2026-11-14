@@ -13,6 +13,7 @@ import { drawOrderOf, layerOfSlot, type DrawOrderOffset } from '../../spine-eval
 import { sequenceCycle, sequenceFrameAt, sequenceRegionName, sequenceSteps, type SequenceKey } from '../../spine-eval/sequence.ts'
 import { slotColorAt, unpackRgba, type Rgba } from '../../spine-eval/color.ts'
 import { IssueCollector, type ConversionIssue } from '../types.ts'
+import { prepareForEngine } from '../prepare.ts'
 import { CLIP_CLASS, cocosUuid, MESH_CLASS, spriteFrameUuid } from '../../cocos/ids.ts'
 import { animation, BLEND, clipComponent, meshRenderer, PrefabDoc, sorting2D, sortingBoundary, sprite, uiTransform } from '../../cocos/json.ts'
 import { CONSTANT, realKeys, type RealKey, type Segment } from '../../cocos/curve.ts'
@@ -79,6 +80,8 @@ export interface CocosExportResult {
   readonly attachments: readonly AttachmentNode[]
   /** 用到了脚本组件(网格 / 遮罩 / 排序边界):AnimatorGoRuntime/ 要一起拷进工程 */
   readonly runtime: boolean
+  /** 实际导出的骨架:约束已经烘成关键帧、linkedmesh 已展开(端到端测试拿它当 Spine 那边的参照) */
+  readonly part: SkeletonPart
 }
 
 const DEG = Math.PI / 180
@@ -486,7 +489,9 @@ function setupVisible(slot: { attachmentName: string | null }, node: { key: stri
 
 export function exportToCocos(input: SkeletonPart, atlas: Atlas, sources: ReadonlyMap<string, Image>, options: CocosExportOptions): CocosExportResult {
   const issues = new IssueCollector()
-  const { part, timelineParents } = resolveLinkedMeshes(input, issues)
+  // 引擎表达不了的两样(3.8 的旋转走最短路径、约束)先折成关键帧,后面全按普通骨骼动画处理
+  const prepared = prepareForEngine(input, issues, options.skin === undefined ? {} : { skin: options.skin })
+  const { part, timelineParents } = resolveLinkedMeshes(prepared, issues)
   const is38 = part.header.major === '3.8'
   const name = options.name
   const doc = new PrefabDoc(name)
@@ -708,10 +713,7 @@ export function exportToCocos(input: SkeletonPart, atlas: Atlas, sources: Readon
     issues.add('info', 'skin', `${part.skins.length} 套皮肤全部导进一个 prefab,初始是 "${initialSkin}";切皮肤 = 把名字带 "(皮肤名)" 的包装节点 active 切一下(${wrapperCount.n} 个)`)
   }
 
-  // ── 约束 ──
-  for (const c of part.ik) issues.loss(`ik.${c.name}`, 'IK 约束没有转(没有求解器),受约束的骨骼停在自己的关键帧上')
-  for (const c of part.transform) issues.loss(`transform.${c.name}`, 'transform 约束在 Cocos 里没有对应物')
-  for (const c of part.path) issues.loss(`path.${c.name}`, 'path 约束在 Cocos 里没有对应物')
+  // 约束(IK / transform / path)在最前面由 prepare.ts 烘成了关键帧并报过了,这里的骨架里没有约束
 
   // ── 动画 ──
   const files: CocosFile[] = []
@@ -750,7 +752,7 @@ export function exportToCocos(input: SkeletonPart, atlas: Atlas, sources: Readon
     if (options.skipImages !== true) files.push({ path: img.path, content: encodePng(img.image) })
     files.push({ path: `${img.path}.meta`, content: imageMeta(img.uuid, img.path.replace(/^images\//, '').replace(/\.png$/, ''), img.width, img.height) })
   }
-  return { files, issues: issues.all, images: images.entries, attachments: attachmentNodes, runtime }
+  return { files, issues: issues.all, images: images.entries, attachments: attachmentNodes, runtime, part }
 }
 
 // ─── 网格 / 遮罩的 deform ─────────────────────────────────────────────────────

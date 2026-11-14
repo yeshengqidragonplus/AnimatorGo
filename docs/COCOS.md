@@ -109,7 +109,10 @@ Spine 的 UpdateRegion 算到 slot 骨骼局部,单影响。
 
 ⚠️ **切动画不回 setup**:`cc.Animation` 换剪辑时,新剪辑没键的属性保持上一条剪辑留下的值(Spine 的 AnimationState 混出时会回 setup)。
 换图 / 绘制顺序 / 颜色的轨道只在有时间轴的动画里写,和 Spine 导出到 Unity 的行为一致;deform 的 shape 权重每条动画都写
-(没有 deform 的写一条全 0),不然上一条动画留下的变形会粘在网格上 —— 这是最显眼的一种。
+(没有 deform 的写一条全 0),不然上一条动画留下的变形会粘在网格上 —— 这是最显眼的一种。**约束烘出来的骨骼通道也每条动画都写**
+(烘焙时就保证了,见 [CONSTRAINTS.md](CONSTRAINTS.md) 第 3 节):wave 的 `12` 里十根骨骼正好停在 setup 上,不写的话接在别的动画后面播,
+网格被扯出去一截。⚠️ **普通骨骼的时间轴还是只在有键的动画里写** —— 一根骨骼在 A 动画里有键、B 里没有,从 A 切到 B 它留在 A 最后的姿势上
+(wave 的 `bone` 的旋转、`区域1拼图2` 的位移就是)。Unity 靠 Write Defaults、Godot 靠 RESET 轨道兜着,Cocos 没有 —— 还没处理。
 
 **曲线**(`src/cocos/curve.ts`):`RealKeyframeValue` 的 `interpolationMode` 管这一帧到下一帧那段 —— LINEAR / CONSTANT(阶梯)/ CUBIC。
 三次段由本帧的 `rightTangent` + `rightTangentWeight` 和下一帧的 `leftTangent` + `leftTangentWeight` 决定,
@@ -234,7 +237,8 @@ gradle 模板要 compileSdk 36 + build-tools 36.0.0,本机只装到 35,`proj/gra
 
 ## 10. 转不过去的(都会报出来)
 
-- IK / transform / path 约束 —— 没有对应物
+- ~~IK / transform / path 约束~~ —— 已做(2026-11-15):导出前烘成受约束骨骼的关键帧,三个引擎共用,见 [CONSTRAINTS.md](CONSTRAINTS.md)。
+  path 的非匀速 / 间距 fixed / 方向 chain 三种模式没做,报 loss
 - 两色染色 —— 只保留亮色
 - 斜切、非默认继承模式 —— 节点没有,报近似
 - 事件 —— 报 loss

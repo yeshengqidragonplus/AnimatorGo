@@ -3,6 +3,7 @@ import type { Attachment, Sequence, Skin } from '../../spine-format/binary/readS
 import type { AnimationData, Timeline } from '../../spine-format/binary/readAnimations.ts'
 import type { Atlas } from '../../core/atlas.ts'
 import { IssueCollector, type ConversionIssue } from '../types.ts'
+import { prepareForEngine } from '../prepare.ts'
 import {
   degreesToQuaternionZ,
   toUnityCurve,
@@ -80,8 +81,9 @@ import { sequenceCycle, sequenceFrameAt, sequenceRegionName, sequenceSteps, type
  *
  * ## 转不过去的东西(见 docs/UNITY-2D.md)
  *
- * - path / transform 约束、IK(也没有烘进曲线)
  * - 两色染色(dark color)
+ *
+ * 约束(IK / transform / path)在最前面由 prepare.ts 烘成受约束骨骼的关键帧,这里看到的是没有约束的骨架。
  *
  * 逐帧绘制顺序(drawOrder)→ 挪过位的 slot 每条动画一条 `m_SortingOrder` 阶梯曲线。
  * 皮肤 → 全部导进一个 prefab,Animator 皮肤层切。linkedmesh → 导出前展开成独立网格(linkedMesh.ts)。
@@ -407,8 +409,10 @@ export function exportToUnity(
   options: UnityExportOptions,
 ): UnityExportResult {
   const issues = new IssueCollector()
+  // 引擎表达不了的两样(3.8 的旋转走最短路径、约束)先折成关键帧,后面全按普通骨骼动画处理
+  const prepared = prepareForEngine(input, issues, options.skin === undefined ? {} : { skin: options.skin })
   // linkedmesh 先展开成普通 mesh,下游全部按 mesh 处理;继承关系只有 deform 要用
-  const { part, timelineParents } = resolveLinkedMeshes(input, issues)
+  const { part, timelineParents } = resolveLinkedMeshes(prepared, issues)
   const scale = 1 / options.pixelsPerUnit
   const name = sanitize(options.name)
   // 3.8 的贝塞尔控制点是归一化的,4.x 是绝对的 —— segmentsOf 要靠这个区分
@@ -2076,10 +2080,6 @@ export function exportToUnity(
 
         if (t.kind === 'drawOrder' || t.kind === 'sequence') {
           continue // 时间轴循环之后统一转成 m_SortingOrder / m_Enabled 曲线
-        } else if (t.kind === 'transform' || t.kind.startsWith('path')) {
-          issues.loss(t.kind, 'Unity 没有 transform / path 约束的对应物,该时间轴已丢弃')
-        } else if (t.kind === 'ik') {
-          issues.loss('ik', 'Unity 没有 IK 约束的对应物,也没有把 IK 的结果烘进曲线 —— 受 IK 驱动的骨骼会停在自己的关键帧上,外观会不一致')
         } else if (t.kind === 'event') {
           issues.add('info', 'event', 'Spine 事件没有转成 Unity 的 AnimationEvent(没有对应的回调函数名)')
         }

@@ -47,7 +47,7 @@ Spine 资产过一遍就会**静默**丢掉约束、皮肤、网格形变。
 | Unity / Godot / Cocos → 中转 | 无损(它们的能力都是 Spine 的子集) |
 | Spine ⇄ 中转 | 无损 |
 | 中转 → Godot | 较少(Godot 原生支持网格形变) |
-| 中转 → Unity / Cocos | **较多且不可避免** —— 它们没有 slot、skin、path 约束的对应物 |
+| 中转 → Unity / Cocos | **较多且不可避免** —— 它们没有 slot、skin、约束的对应物(约束烘成关键帧,在引擎里不再是约束) |
 
 **「Spine → Unity → 改 → 转回 Spine」这种往返做不到**,不要朝这个方向投入。
 

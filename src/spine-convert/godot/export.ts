@@ -13,6 +13,7 @@ import { drawOrderOf, layerOfSlot, type DrawOrderOffset } from '../../spine-eval
 import { sequenceCycle, sequenceFrameAt, sequenceRegionName, sequenceSteps, type SequenceKey } from '../../spine-eval/sequence.ts'
 import { slotColorAt } from '../../spine-eval/color.ts'
 import { IssueCollector, type ConversionIssue } from '../types.ts'
+import { prepareForEngine } from '../prepare.ts'
 import { clipGroups, clipOnSteps, clipToggled, type ClipGroup } from '../clipping.ts'
 import * as G from '../../godot/tscn.ts'
 
@@ -489,7 +490,9 @@ export function exportToGodot(
   options: GodotExportOptions,
 ): GodotExportResult {
   const issues = new IssueCollector()
-  const { part, timelineParents } = resolveLinkedMeshes(input, issues)
+  // 引擎表达不了的两样(3.8 的旋转走最短路径、约束)先折成关键帧,后面全按普通骨骼动画处理
+  const prepared = prepareForEngine(input, issues, options.skin === undefined ? {} : { skin: options.skin })
+  const { part, timelineParents } = resolveLinkedMeshes(prepared, issues)
   const is38 = part.header.major === '3.8'
   const rootName = nodeName(options.name)
   const names = new Names()
@@ -771,10 +774,7 @@ export function exportToGodot(
     issues.add('info', 'skin', `${part.skins.length} 套皮肤全部导进一个场景,运行时 \`$SkinPlayer.play("皮肤名")\` 切换,初始是 "${initialSkin}"`)
   }
 
-  // ── 约束 ──
-  for (const c of part.ik) issues.loss(`ik.${c.name}`, 'IK 约束没有转(Godot 的 SkeletonModification2D 还是实验特性),受约束的骨骼停在自己的关键帧上')
-  for (const c of part.transform) issues.loss(`transform.${c.name}`, 'transform 约束在 Godot 里没有对应物')
-  for (const c of part.path) issues.loss(`path.${c.name}`, 'path 约束在 Godot 里没有对应物')
+  // 约束(IK / transform / path)在最前面由 prepare.ts 烘成了关键帧并报过了,这里的骨架里没有约束
 
   // ── 动画 ──
   const animationIds: string[] = []

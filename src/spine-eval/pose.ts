@@ -12,6 +12,7 @@ import { lastPerProperty } from '../spine-format/duplicateTimelines.ts'
  *
  * - 骨骼时间轴:rotate / translate / scale / shear,以及 4.x 拆开的 X / Y 单分量版
  * - 曲线:线性、阶梯、贝塞尔。**3.8 的控制点是归一化的,4.x 是绝对的**,两套都认
+ * - **3.8 的旋转走最短路径**(相邻两帧差超过 180° 时折回来),4.x 不折
  * - 继承模式:默认与 onlyTranslation。其余三种(noRotationOrReflection / noScale /
  *   noScaleOrReflection)按默认算 —— 导出器已经对这些骨骼报了 approximated
  * - **不做约束**:IK / transform / path 一律不应用。调用方要知道这一点
@@ -97,6 +98,33 @@ export interface PoseOptions {
   readonly unityCompatible?: boolean
 }
 
+/** 一根骨骼的世界矩阵:局部值接到父骨骼的世界矩阵上(根骨骼传 null) */
+export function boneWorld(bone: BoneRecord, l: BoneLocal, parent: Affine | null, options: PoseOptions = {}): Affine {
+  const unity = options.unityCompatible === true
+  const shearX = unity ? 0 : l.shearX
+  const shearY = unity ? 0 : l.shearY
+  const rotationY = l.rotation + 90 + shearY
+  const la = Math.cos(DEG * (l.rotation + shearX)) * l.scaleX
+  const lb = Math.cos(DEG * rotationY) * l.scaleY
+  const lc = Math.sin(DEG * (l.rotation + shearX)) * l.scaleX
+  const ld = Math.sin(DEG * rotationY) * l.scaleY
+  if (parent === null) return { a: la, b: lb, c: lc, d: ld, x: l.x, y: l.y }
+
+  const mode = unity ? MODE_NORMAL : bone.transformMode
+  const x = parent.a * l.x + parent.b * l.y + parent.x
+  const y = parent.c * l.x + parent.d * l.y + parent.y
+  // 只继承位置:自己的旋转 / 缩放 / 斜切直接就是世界值
+  if (mode === MODE_ONLY_TRANSLATION) return { a: la, b: lb, c: lc, d: ld, x, y }
+  return {
+    a: parent.a * la + parent.b * lc,
+    b: parent.a * lb + parent.b * ld,
+    c: parent.c * la + parent.d * lc,
+    d: parent.c * lb + parent.d * ld,
+    x,
+    y,
+  }
+}
+
 /**
  * 由每根骨骼的局部值算世界矩阵。`bones` 必须父在子之前(Spine 的文件顺序保证这点)。
  */
@@ -105,40 +133,9 @@ export function worldTransforms(
   locals: readonly BoneLocal[],
   options: PoseOptions = {},
 ): Affine[] {
-  const unity = options.unityCompatible === true
   const out: Affine[] = []
   bones.forEach((bone, i) => {
-    const l = locals[i]!
-    const shearX = unity ? 0 : l.shearX
-    const shearY = unity ? 0 : l.shearY
-    const rotationY = l.rotation + 90 + shearY
-    const la = Math.cos(DEG * (l.rotation + shearX)) * l.scaleX
-    const lb = Math.cos(DEG * rotationY) * l.scaleY
-    const lc = Math.sin(DEG * (l.rotation + shearX)) * l.scaleX
-    const ld = Math.sin(DEG * rotationY) * l.scaleY
-
-    const parent = bone.parent < 0 ? null : out[bone.parent]
-    if (parent === null || parent === undefined) {
-      out.push({ a: la, b: lb, c: lc, d: ld, x: l.x, y: l.y })
-      return
-    }
-
-    const mode = unity ? MODE_NORMAL : bone.transformMode
-    const x = parent.a * l.x + parent.b * l.y + parent.x
-    const y = parent.c * l.x + parent.d * l.y + parent.y
-    if (mode === MODE_ONLY_TRANSLATION) {
-      // 只继承位置,自己的旋转/缩放/斜切直接就是世界值
-      out.push({ a: la, b: lb, c: lc, d: ld, x, y })
-      return
-    }
-    out.push({
-      a: parent.a * la + parent.b * lc,
-      b: parent.a * lb + parent.b * ld,
-      c: parent.c * la + parent.d * lc,
-      d: parent.c * lb + parent.d * ld,
-      x,
-      y,
-    })
+    out.push(boneWorld(bone, locals[i]!, bone.parent < 0 ? null : out[bone.parent] ?? null, options))
   })
   return out
 }
@@ -182,6 +179,38 @@ function solveParam(target: number, x0: number, cx1: number, cx2: number, x3: nu
 }
 
 /**
+ * 贝塞尔的折线近似:> 0 时每段曲线按参数均分成这么多段直线来求值。只给对照标准答案用 ——
+ * Spine 运行时就是这么算曲线的(10 段),和精确的贝塞尔差到千分之几;导出给引擎的是精确的贝塞尔,平时不开。
+ */
+let curveSegments = 0
+
+/** 在 run 里面曲线按 segments 段折线求值(见 curveSegments),出来恢复 */
+export function withCurveSegments<T>(segments: number, run: () => T): T {
+  const before = curveSegments
+  curveSegments = segments
+  try {
+    return run()
+  } finally {
+    curveSegments = before
+  }
+}
+
+/** 折线上横坐标 target 处的纵坐标:(x0, y0) → 控制点 → (x3, y3) 的三次曲线按参数均分 */
+function polyline(target: number, x0: number, cx1: number, cx2: number, x3: number, y0: number, cy1: number, cy2: number, y3: number): number {
+  let px = x0
+  let py = y0
+  for (let j = 1; j <= curveSegments; j++) {
+    const s = j / curveSegments
+    const x = j === curveSegments ? x3 : cubic(s, x0, cx1, cx2, x3)
+    const y = j === curveSegments ? y3 : cubic(s, y0, cy1, cy2, y3)
+    if (target <= x || j === curveSegments) return x === px ? y : py + ((y - py) * (target - px)) / (x - px)
+    px = x
+    py = y
+  }
+  return y3
+}
+
+/**
  * 帧 i → i+1 之间,时间 t 处某个分量的值。
  *
  * `component` 是该值在时间轴里的分量下标(translate 的 y 是 1)。
@@ -212,11 +241,13 @@ export function valueBetween(
   if (is38) {
     // 归一化:x、y 都在 0..1
     const p = (t - t0) / (t1 - t0)
+    if (curveSegments > 0) return v0 + (v1 - v0) * polyline(p, 0, b[0]!, b[2]!, 1, 0, b[1]!, b[3]!, 1)
     const s = solveParam(p, 0, b[0]!, b[2]!, 1)
     const y = cubic(s, 0, b[1]!, b[3]!, 1)
     return v0 + (v1 - v0) * y
   }
   // 绝对:控制点直接是 (时间, 取值)
+  if (curveSegments > 0) return polyline(t, t0, b[0]!, b[2]!, t1, v0, b[1]!, b[3]!, v1)
   const s = solveParam(t, t0, b[0]!, b[2]!, t1)
   return cubic(s, v0, b[1]!, b[3]!, v1)
 }
@@ -237,6 +268,41 @@ export function timelineValue(
     if (t < Number(frames[i + 1]!['time'])) return valueBetween(frames, i, name, t, is38, component)
   }
   return Number(frames[frames.length - 1]![name])
+}
+
+/**
+ * 3.8 的旋转时间轴在 t 处的取值:相邻两帧之间**走最短路径** —— 差值折到 ±180° 以内再插值(曲线作用在折过的差值上)。
+ * 两帧写的是 177° 和 −178° 的话是转 5°,不是倒转 355°。对照运行时的输出定的(female_lead 的 though_hair_2);
+ * 4.x 不折,关键帧的值可以超过 ±180°,写多少转多少。
+ */
+export function rotation38(frames: readonly Frame[], t: number): number | null {
+  if (frames.length === 0) return null
+  if (t < Number(frames[0]!['time'])) return null
+  for (let i = 0; i < frames.length - 1; i++) {
+    if (t >= Number(frames[i + 1]!['time'])) continue
+    const v0 = Number(frames[i]!['value'])
+    const span = Number(frames[i + 1]!['value']) - v0
+    const plain = valueBetween(frames, i, 'value', t, true)
+    if (span < 180 && span >= -180) return plain
+    return v0 + rotationStep38(span) * ((plain - v0) / span)
+  }
+  return Number(frames[frames.length - 1]!['value'])
+}
+
+/**
+ * 3.8 的旋转时间轴相邻两帧之间实际转过的角度:差值折到 [−180, 180)。正好差 180° 的按 −180° 转(顺时针)——
+ * Spine 3.8 运行时就是这个取舍,两帧写 0° 和 180° 是顺时针转过去的。
+ */
+export function rotationStep38(delta: number): number {
+  return delta - 360 * Math.floor((delta + 180) / 360)
+}
+
+/** 角度差折到 [−180, 180](约束里混合角度用;正好 ±180° 的不动) */
+export function shortestDegrees(d: number): number {
+  let r = d % 360
+  if (r > 180) r -= 360
+  else if (r < -180) r += 360
+  return r
 }
 
 // ─── 姿势 ────────────────────────────────────────────────────────────────────
@@ -272,7 +338,7 @@ export function localsAt(part: SkeletonPart, animation: AnimationData, time: num
 
     switch (t.kind) {
       case 'rotate': {
-        const r = v('value')
+        const r = is38 ? rotation38(t.frames, time) : v('value')
         if (r !== null) l.rotation += r
         break
       }

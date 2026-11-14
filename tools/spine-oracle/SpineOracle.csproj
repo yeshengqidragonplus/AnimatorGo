@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- 见 Program.cs 开头。spine-csharp 从外面指进来:-p:SpineCSharp=<目录>,不进仓库 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarningLevel>0</WarningLevel>
+    <NoWarn>$(NoWarn);CS0649;CS0414;CS0169;CS0219;CS0162;CS0618;CS0108;CS0109;CS1591;SYSLIB0011</NoWarn>
+    <AssemblyName>SpineOracle</AssemblyName>
+    <RootNamespace>SpineOracle</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="$(SpineCSharp)/**/*.cs" />
+  </ItemGroup>
+
+</Project>

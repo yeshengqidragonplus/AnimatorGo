@@ -18,12 +18,12 @@
 | slot 换图 | 一个 attachment 一个物体 + 渲染器 `m_Enabled` 阶梯曲线;初始显隐按 setup pose(同一 slot 只亮 `attachmentName` 那个) | ✅ 可映射(不必用 SpriteLibrary) |
 | 皮肤 | 没有查表;用 GameObject `m_IsActive` + Animator 第二层「每套皮肤一个 state」 | ✅ **一个 prefab 装全部皮肤**,`animator.Play("皮肤名", 1)` 切,见第 13 节 |
 | 骨骼 TRS 动画 | `.anim` 的 Position / Euler / Scale 曲线 | ✅ 可映射 |
-| IK | 包内 `IK/` 模块 | ⚠️ 有,但**未转换也未烘进曲线**,受 IK 驱动的骨骼停在自己的关键帧上 |
+| IK | 包内 `IK/` 模块(求解细节和 Spine 不一样,没用它) | ✅ **烘成受约束骨骼的关键帧**(2026-11-15),见 [CONSTRAINTS.md](CONSTRAINTS.md) |
 | **deform 顶点关键帧** | 2D 包里没有;用 **`SkinnedMeshRenderer` 的 Blend Shape** | ✅ **走另一条网格路径**,见第 11 节 |
 | 逐帧绘制顺序 | 挪过位的 slot 每条动画一条 `m_SortingOrder` 阶梯曲线 | ✅ 可映射,见第 12 节 |
 | linkedmesh(共享网格) | 导出前展开成独立网格,继承的 deform 同一条时间轴驱动多个网格 | ✅ 可映射,见第 14 节 |
 | 4.1 序列帧(sequence) | 每帧一个节点,m_Enabled =「attachment 亮着」且「是这一帧」的阶梯曲线 | ✅ 可映射,见第 15 节 |
-| **path / transform 约束** | —— | ❌ 没有 |
+| **path / transform 约束** | 没有对应物 | ✅ **烘成关键帧**(同上);path 的非匀速 / 间距 fixed / 方向 chain 三种模式没做,报 loss |
 | **两色染色(dark)** | —— | ❌ 没有 |
 | attachment 自己的颜色 | 乘进挂图节点的颜色:SpriteRenderer 的 `m_Color`(颜色曲线按它缩放)、SkinnedMeshRenderer 的顶点色 | ✅ 可映射,见第 19 节 |
 | clipping 遮罩 | `SpriteMask`(形状 = sprite 的自定义网格)+ 渲染器「只在遮罩里显示」 | ✅ 可映射,见第 17 节 |
@@ -754,8 +754,8 @@ mesh 各帧的顶点、pivot、绑定都跟着图走,换 sprite 换不动网格;
 ## 16. 读回:Unity 角色 → Spine / Godot(`src/spine-convert/unity-import/`)
 
 用途:角色导到 Unity、**在 Unity 里改过之后**再转到 Godot(或 Spine JSON);也读别人在 Unity 里做的 2D 角色。
-这不是往返编辑 —— 读回来的是 Unity 那一份,Spine 有而 Unity 没有的东西(约束、shear、两色染色……)导出时已经报过丢失,
-读回来也不会有。
+这不是往返编辑 —— 读回来的是 Unity 那一份,Spine 有而 Unity 没有的东西(shear、两色染色……)导出时已经报过丢失,
+读回来也不会有;约束导出时烘成了关键帧,读回来是那些键,不是约束。
 
 输入是一个目录:**正好一个 `.prefab`**,加上 `.anim`、controller(只用来定动画顺序)、贴图 / Mesh / 材质及其 `.meta`。
 根物体是角色本身,它自己的变换是摆在场景里的位置,不算骨骼。`--ppu` 要与导出时一致。
@@ -1044,7 +1044,20 @@ SkinnedMeshRenderer 的顶点色按工程色彩空间换回 sRGB(`pnpm from-unit
   `loop` 里 3.33 → 4.33 秒的闪烁照常(调试输出的颜色就是 slot alpha × 0.29);35701 的烟带上米色、淡入淡出照常;wave 的影子是沙色
   (颜色动画仍是 11.7 的 loss)
 
-## 20. 待确认
+## 20. 约束:烘成关键帧(2026-11-15)
+
+IK / transform / path 约束在导出前由 `spine-convert/prepare.ts` 烘成受约束骨骼的关键帧(求解器对照过 Spine 运行时的输出),
+Unity 导出器拿到的是一副没有约束的普通骨架 —— 规则、烘法、验证数字都在 [CONSTRAINTS.md](CONSTRAINTS.md)。和 Unity 有关的三件事:
+
+- **改挂**:约束在世界空间里转骨骼、父骨骼缩放又不均匀时,留在原父骨骼下面要靠斜切才摆得出来,而 Transform 没有斜切。
+  这种骨骼改挂到缩放均匀的祖先下面(世界姿势不变),prefab 里它不在原来的父物体底下 —— 报 info。wave 的十根骨骼就是这样(父骨骼 2.12 × 1)
+- **Bone4 的截断误差会变大**:约束没转的时候 wave 的十根骨骼一起平移,每顶点 8 根截成 4 根不亏(≤ 1.1 像素);烘完以后骨骼之间真的在
+  相对运动,截断拟合的最大偏差是 8.8 像素(导出时报出来的就是这个数)。工程 Quality 全设 Unlimited + `--skin-quality auto` 可以用满
+- **3.8 的旋转**:相邻两个旋转关键帧差到 180° 以上的,3.8 走最短路径、`.anim` 的 Euler 曲线是写多少转多少 —— 导出前改写成连续的角度
+
+端到端测试的 Spine 参照改成烘完的骨架(`loadPart`);在 Unity 里按 Animator 渲过 MX2_cat(之前前爪是塌的)和 wave。
+
+## 21. 待确认
 
 - `.anim` 里驱动 `SpriteResolver` 的曲线具体形态(尚无样本)。
   目前换 attachment 走的是**一个 attachment 一个物体 + `m_IsActive` 阶梯曲线**,

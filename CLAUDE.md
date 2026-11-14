@@ -94,6 +94,11 @@ pnpm unity <骨架文件或目录> [--out 目录] [--ppu 100] [--atlas 图集] [
 `--rp` 不给的话会**从输出目录往上找 Unity 工程的 `Packages/manifest.json`**
 自己判断内置管线还是 URP —— 两套的默认 sprite 材质不是同一个,给错了整个角色是粉红的。
 
+**约束(IK / transform / path)导出前烘成受约束骨骼的关键帧**,三个引擎共用(`src/spine-convert/prepare.ts`),每个约束报一条 approximated。
+求解器 `src/spine-eval/constraints.ts` 是自己写的,规则对照 Spine 运行时的输出定(`tools/spine-oracle` 调用户工程里的 spine-csharp,只当黑盒;
+数据在 `res/spine-oracle/`)。⚠️ 约束在世界空间里转骨骼、父骨骼缩放又不均匀时,骨骼会**改挂**到缩放均匀的祖先下面(不然要靠斜切)。
+path 的非匀速 / 间距 fixed / 方向 chain 没做(没样本),报 loss。详见 [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md)。
+
 **网格有两条路径。** 默认 SpriteRenderer + SpriteSkin;**只有** SpriteSkin 表达不了的网格
 (有 deform 顶点动画 / 绑定姿势非刚性 / 图集缩放不一致)改走 SkinnedMeshRenderer + Mesh `.asset`,
 deform 变成 Blend Shape。绑完又改过顶点的网格,**同一根骨骼在 `m_Bones` 里占多个槽位**、各带一个 bindpose,每个影响原样表达,
@@ -288,6 +293,7 @@ Godot / Unity / Cocos 的统一 Runtime Package 与模板在 `runtime-templates/
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构、`core`/`render` 分层、导出器职责、算法选型 |
 | [docs/FORMAT.md](docs/FORMAT.md) | **格式规范** —— 所有运行时的共同契约 |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | 已否决方案及理由 |
+| [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md) | 约束 → 关键帧:求解规则、标准答案的用法、烘焙的坑 |
 
 ## 硬约束
 
@@ -340,7 +346,7 @@ render/   薄适配层。PixiJS / Godot / Unity / Cocos 各一个
 
 以下均已评估否决,理由见 [docs/DECISIONS.md](docs/DECISIONS.md)。不要因为「技术上可行」重提:
 
-- 复制、移植或翻译 Spine Runtime 源码(解析器与序列化器必须自行实现)
+- 复制、移植或翻译 Spine Runtime 源码(解析器与序列化器必须自行实现;约束求解器拿运行时的**输出**当黑盒答案对照,不看源码)
 - Live2D `.moc3` 导出
 - DragonBones 格式作为中转模型
 - 用编辑器的 `core/` 格式当中转模型(它是子集,会静默丢特性)
@@ -373,6 +379,11 @@ render/   薄适配层。PixiJS / Godot / Unity / Cocos 各一个
 - ⚠️ **贝塞尔控制点两版不是一个坐标系**:3.8 是归一化的百分比,4.x 是绝对时间/取值。
   弄混了不崩溃,只是所有缓动悄悄变形 —— 这是本项目最难自己发现的一类错。
   见 [SPINE-BINARY.md](docs/SPINE-BINARY.md) 7.4 与 `src/spine-format/bezier.ts`
+- ⚠️ **3.8 的旋转时间轴相邻两帧之间走最短路径,4.x 不折**(对照两个版本的运行时定的)—— 导出到引擎前要把 3.8 的旋转键改写成连续的角度
+  (`prepare.ts` 的 `unwrapRotations`),不然差到 180° 以上的两帧多转一圈。⚠️ `pnpm convert` 3.8 → 4.1 还是原样照抄,**没修**(等用户定)
+- ⚠️ **约束求解器给出的「局部值」不能直接拿来烘** —— 它(和 Spine 一样)是相对父骨骼当时的矩阵折出来的,约束的骨骼列表里子骨骼排在
+  父骨骼前面时就是旧的。烘焙一律由最终的世界矩阵反解;验烘焙要拿「烘完按普通骨骼动画求值」对运行时,只验求解器的世界矩阵验不出来。
+  阶梯、改挂、每条动画都写这几条也是这么逼出来的,见 [CONSTRAINTS.md](docs/CONSTRAINTS.md) 第 3 节
 - **加权网格的绑定姿势不是 setup pose** —— 「第二套」网格是在动画中某个姿势下画的,
   必须从网格自己的逐顶点骨骼坐标反解。见 [UNITY-2D.md](docs/UNITY-2D.md) 第 6 节
 - ⚠️ **缩放不是全局的** —— 一个网格可以被画成图片的任意倍数。只有**加权网格**

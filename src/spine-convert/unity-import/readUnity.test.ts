@@ -16,6 +16,15 @@ import { list, map, num, parseUnityYaml, parseYamlDocument, ref, str, vec } from
 import { spriteRecord } from '../../unity/spriteMeta.ts'
 import { expandPsdImports } from './expandPsd.ts'
 import { readUnityDir } from '../../cli/unityDir.ts'
+import { prepareForEngine } from '../prepare.ts'
+import { IssueCollector } from '../types.ts'
+
+/**
+ * 参照用的骨架 = 导出器实际导出的那份:约束烘成关键帧、3.8 的旋转展开成连续角度(spine-convert/prepare.ts)。
+ * 烘得对不对由 prepare.test.ts / constraints.oracle.test.ts 管;导出器拿到它自己再做一遍是空操作。
+ */
+const loadPart = (file: string) => prepareForEngine(readSkeletonPart(new Uint8Array(readFileSync(file))), new IssueCollector())
+
 
 /**
  * Unity 读取器的验收。
@@ -156,7 +165,7 @@ function compareColorsWithUnity(files: ReadonlyMap<string, string | Uint8Array>)
  * 别的用例全被盖住。跳过的 suite 不跑 beforeAll。
  */
 function exportSample(skel: string, atlasPath: string) {
-  const part = readSkeletonPart(new Uint8Array(readFileSync(skel)))
+  const part = loadPart(skel)
   const atlas = parseAtlas(readFileSync(atlasPath, 'utf8'))
   const dir = atlasPath.slice(0, atlasPath.lastIndexOf('/'))
   const sources = new Map<string, Image>(atlas.pages.map((p) => [p.name, decodePng(new Uint8Array(readFileSync(`${dir}/${p.name}`)))]))
@@ -225,7 +234,7 @@ for (const sample of SAMPLES) {
 
 /** MX2_cat 的 slot 轮流改成四种混合模式 */
 function loadBlendedCat() {
-  const part = readSkeletonPart(new Uint8Array(readFileSync('res/spine/4.1/MX2_cat.skel.bytes')))
+  const part = loadPart('res/spine/4.1/MX2_cat.skel.bytes')
   const atlas = parseAtlas(readFileSync('res/spine/4.1/MX2_cat.atlas.txt', 'utf8'))
   const sources = new Map<string, Image>(atlas.pages.map((p) => [p.name, decodePng(new Uint8Array(readFileSync(`res/spine/4.1/${p.name}`)))]))
   return { atlas, sources, blended: { ...part, slots: part.slots.map((s, i) => ({ ...s, blendMode: i % 4 })) } }

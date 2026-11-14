@@ -37,6 +37,7 @@ const SAMPLES: { label: string; skel: string; atlas: string }[] = [
   { label: 'customer_1(加权网格 deform)', skel: `${MC2}/Customer1/customer_1.skel.bytes`, atlas: `${MC2}/Customer1/customer_1.atlas.txt` },
   { label: 'Female staff(linkedmesh)', skel: `${MC2}/Customer12/Female staff.skel.bytes`, atlas: `${MC2}/Customer12/Female staff.atlas.txt` },
   { label: 'Easter_card(遮罩 + deform + 绘制顺序)', skel: `${MC2}/CardCollectMain/Easter_card.skel.bytes`, atlas: `${MC2}/CardCollectMain/Easter_card.atlas.txt` },
+  { label: 'wave(path 约束烘成关键帧 + 改挂,每顶点最多 8 根骨骼)', skel: `${MC2}/wave/wave.skel.bytes`, atlas: `${MC2}/wave/wave.atlas.txt` },
 ]
 
 /** 关键帧时刻(含 deform / sequence 的帧)和相邻关键帧的中点 */
@@ -62,8 +63,8 @@ function exportSample(sample: (typeof SAMPLES)[number]) {
   const result = exportToCocos(part0, atlas, sources, { name: 'sample' })
   const files = new Map(result.files.map((f) => [f.path, f.content]))
   const scene = loadCocosScene(files, 'sample.prefab')
-  // 求值用展开过 linkedmesh 的骨架(导出器内部也是)—— 这里只拿原骨架的动画和 slot,attachment 从导出结果取
-  const part = part0
+  // 参照用导出器实际导出的那份骨架:约束已经烘成关键帧(烘得对不对由 prepare.test.ts / constraints.oracle.test.ts 管)、linkedmesh 已展开
+  const part = result.part
   const initialSkin = result.issues.find((i) => i.path === 'skin')?.message.match(/初始是 "([^"]+)"/)?.[1] ?? part.skins[0]!.name
   const is38 = part.header.major === '3.8'
 
@@ -115,7 +116,7 @@ function exportSample(sample: (typeof SAMPLES)[number]) {
     return { excess, where }
   }
 
-  return { part, atlas, result, files, scene, initialSkin, is38, inSkin, worstAt }
+  return { part, part0, atlas, result, files, scene, initialSkin, is38, inSkin, worstAt }
 }
 
 for (const sample of SAMPLES) {
@@ -290,14 +291,17 @@ describe.skipIf(!hasAssets || !existsSync(sample.skel) || !existsSync(sample.atl
     }
   })
 
-  it('有损的地方都报出来了:约束一条 loss;网格 / 遮罩走脚本组件只报 info(runtime),不再是 loss;图片部件没有 loss', () => {
-    const { part, result } = exported
+  it('有损的地方都报出来了:约束烘成关键帧报 approximated;网格 / 遮罩走脚本组件只报 info(runtime),不再是 loss;图片部件没有 loss', () => {
+    const { part, part0, result } = exported
     const kinds = new Set(result.issues.map((i) => `${i.level}:${i.path.split('.')[0]}`))
     const hasMesh = part.skins.some((s) => s.slots.some((e) => e.attachments.some((a) => a.type === 'mesh' || a.type === 'linkedmesh' || a.type === 'clipping')))
     expect(result.runtime).toBe(hasMesh)
     expect(kinds.has('info:runtime')).toBe(hasMesh)
     expect(result.issues.filter((i) => i.level === 'loss' && /^(mesh|deform|clipping)\./.test(i.path))).toEqual([])
-    if (part.ik.length > 0) expect(kinds.has('loss:ik')).toBe(true)
+    // 约束烘进关键帧,报 approximated 不报 loss;烘完的骨架里不再有约束
+    if (part0.ik.length > 0) expect(kinds.has('approximated:ik')).toBe(true)
+    expect(part.ik.length + part.transform.length + part.path.length).toBe(0)
+    expect(result.issues.filter((i) => i.level === 'loss' && /^(ik|transform)\./.test(i.path))).toEqual([])
     expect(result.issues.filter((i) => i.level === 'loss' && i.path.startsWith('region.'))).toEqual([])
   })
 

@@ -12,6 +12,7 @@ import { attachmentVertices } from '../../spine-eval/vertices.ts'
 import { lastPerProperty } from '../../spine-format/duplicateTimelines.ts'
 import { parseScene, type ParsedSection, type ParsedValue } from '../../godot/tscn.ts'
 import { exportToGodot } from './export.ts'
+import { prepareForEngine } from '../prepare.ts'
 
 /**
  * Spine → Godot 的**端到端校验**。
@@ -231,11 +232,13 @@ const SAMPLES: { label: string; skel: string; atlas: string }[] = [
  * 别的用例全被盖住。跳过的 suite 不跑 beforeAll。
  */
 function exportSample(sample: (typeof SAMPLES)[number]) {
-  const part = readSkeletonPart(new Uint8Array(readFileSync(sample.skel)))
+  const raw = readSkeletonPart(new Uint8Array(readFileSync(sample.skel)))
+  // 参照用导出器实际导出的那份:约束烘成关键帧、3.8 的旋转展开(prepare.ts;烘得对不对由 prepare.test.ts / constraints.oracle.test.ts 管)
+  const part = prepareForEngine(raw, new IssueCollector())
   const atlas = parseAtlas(readFileSync(sample.atlas, 'utf8'))
   const dir = sample.atlas.slice(0, sample.atlas.lastIndexOf('/'))
   const sources = new Map<string, Image>(atlas.pages.map((p) => [p.name, decodePng(new Uint8Array(readFileSync(`${dir}/${p.name}`)))]))
-  const result = exportToGodot(part, atlas, sources, { name: 'sample', resDir: 'res://sample' })
+  const result = exportToGodot(raw, atlas, sources, { name: 'sample', resDir: 'res://sample' })
   const text = result.files.find((f) => f.path === 'sample.tscn')!.content as string
   const scene = new GodotScene(text)
 
@@ -263,7 +266,11 @@ function exportSample(sample: (typeof SAMPLES)[number]) {
   const reported = new Map<string, number>()
   for (const i of result.issues) {
     const m = /最多偏 ([\d.]+) 像素/.exec(i.message)
-    if (m !== null && i.path.startsWith('mesh.')) reported.set(i.path.slice('mesh.'.length), Number(m[1]))
+    // 两个 slot 可以挂同名的网格(wave 的 tiao),报告按名字分不开 —— 取大的
+    if (m !== null && i.path.startsWith('mesh.')) {
+      const name = i.path.slice('mesh.'.length)
+      reported.set(name, Math.max(reported.get(name) ?? 0, Number(m[1])))
+    }
   }
 
   /** 超出允许偏差的最大值(≤ 0 就是全部在容差内) */
@@ -286,7 +293,7 @@ function exportSample(sample: (typeof SAMPLES)[number]) {
     return { excess, where }
   }
 
-  return { part, result, scene, pairs, worstAt }
+  return { part, raw, result, scene, pairs, worstAt }
 }
 
 for (const sample of SAMPLES) {
@@ -461,11 +468,14 @@ describe.skipIf(!hasAssets || !existsSync(sample.skel) || !existsSync(sample.atl
     }
   })
 
-  it('有损的地方都报出来了(IK / transform 约束)', () => {
-    const { part, result } = exported
+  it('约束烘进关键帧:每个约束报一条 approximated(不再是 loss),烘完的骨架里没有约束了', () => {
+    const { part, raw, result } = exported
     const kinds = result.issues.map((i) => `${i.level}:${i.path}`)
-    expect(kinds.filter((k) => k.startsWith('loss:ik.')).length).toBe(part.ik.length)
-    expect(kinds.filter((k) => k.startsWith('loss:transform.')).length).toBe(part.transform.length)
+    expect(kinds.filter((k) => k.startsWith('approximated:ik.')).length).toBe(raw.ik.length)
+    expect(kinds.filter((k) => k.startsWith('approximated:transform.')).length).toBe(raw.transform.length)
+    expect(kinds.filter((k) => k.startsWith('approximated:path.')).length).toBe(raw.path.length)
+    expect(kinds.filter((k) => /^loss:(ik|transform|path)\./.test(k))).toEqual([])
+    expect(part.ik.length + part.transform.length + part.path.length).toBe(0)
   })
 })
 }

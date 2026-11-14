@@ -227,7 +227,9 @@ MergeCooking2 的 7 个本地样本存在才跑(加权 deform、全靠 deform、
 
 ## 11. 转不过去的(都会报出来)
 
-- IK / transform / path 约束 —— 没转,受约束的骨骼停在自己的关键帧上(与 Unity 导出一致)
+- ~~IK / transform / path 约束~~ —— 已做(2026-11-15):导出前烘成受约束骨骼的关键帧,三个引擎共用,见 [CONSTRAINTS.md](CONSTRAINTS.md)。
+  path 的非匀速 / 间距 fixed / 方向 chain 三种模式没做,报 loss。⚠️ 约束在世界空间里转骨骼、父骨骼缩放不均匀时,骨骼会改挂到缩放均匀的
+  祖先下面(Godot 的 skew 其实表达得了,但前处理三个引擎共用,Unity / Cocos 没有斜切)
 - Spine 事件、两色染色的暗色、非默认继承模式、screen 混合
 - clipping:绘制顺序动画改了遮罩的范围、两个遮罩范围重叠、加权的遮罩多边形 —— 都报 approximated(第 12 节)
 - 每顶点超过 4 根骨骼:Godot 只用 4 根。挑留哪 4 根、拟合坐标后仍超 0.5 像素的报 approximated(第 6 节)
