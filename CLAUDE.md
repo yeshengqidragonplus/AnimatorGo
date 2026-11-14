@@ -173,10 +173,10 @@ collect.mjs,逐帧比;Android 真机:`build-android.json` 命令行构建只生�
 面板藏着时绘制缓冲不清、截图全是上一帧的鬼影。端到端测试把写出的 prefab 和 `.anim` 读回来按 Cocos 的规则算四角 / 网格顶点 /
 谁被裁 / 显隐 / 先后 / 颜色(网格顶点 import 运行时那份蒙皮代码算),和 Spine 求值比。
 
-Unity 角色读回(我们导到 Unity、又在 Unity 里改过的,或别人在 Unity 里做的)→ Godot / Spine JSON:
+Unity 角色读回(我们导到 Unity、又在 Unity 里改过的,或别人在 Unity 里做的)→ Godot / Cocos / Spine JSON:
 
 ```bash
-pnpm from-unity <Unity 角色目录> --to godot|json [--out 目录] [--ppu 100] [--skin 初始皮肤] [--color-space linear|gamma]
+pnpm from-unity <Unity 角色目录> --to godot|cocos|json [--out 目录] [--ppu 100] [--skin 初始皮肤] [--color-space linear|gamma] [--isolate auto|on|off]
 ```
 
 **按 Unity 的规则读**:带渲染器的物体下面挂着东西 / 被动画驱动时也是骨骼;显示 = `m_Enabled` 且各级 `m_IsActive`;
@@ -185,6 +185,8 @@ pnpm from-unity <Unity 角色目录> --to godot|json [--out 目录] [--ppu 100] 
 **PSD Importer 的角色(`.psb` / `.psd`)也能读**:按 `.meta` + Photoshop 图层把 Unity 导入时在内存里生成的 prefab 和大图重建出来
 (`unity-import/expandPsd.ts`),标准答案是 Unity 自己导入的结果(`tools/unity/AnimatorGoDumpPsd.cs` 导出,存在 `res/unity-psd/`)。
 SpriteResolver 换装、2D IK 还读不了(会报)。详见 [docs/UNITY-2D.md](docs/UNITY-2D.md) 第 16 节。
+`--to cocos` 和 `--to godot` 一样是「读成中转模型 → 现成的写出器」(`pnpm cocos` 那一个,运行时脚本同样拷到输出目录 `AnimatorGoRuntime/`,
+`--isolate` 同义);端到端测试里有四个样本走这条路(`cocos/export.test.ts` 的 `viaUnity`),探针里和 Spine → Cocos 的画面逐像素对过。
 
 跑单个测试文件:`pnpm exec vitest run src/core/math.test.ts`
 跑单个用例:`pnpm exec vitest run -t "旋转差值走最短路径"`

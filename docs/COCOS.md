@@ -162,11 +162,26 @@ s·a 里的 a 是贴图的 a × slot 颜色的 a,着色器只会把 slot 颜色�
 剩下的近似只有颜色曲线两个关键帧之间:Cocos 对预乘后的值直线插值,rgb 和 a 同时变的那一段和 Spine 的乘积略有差别(只变 a 的淡入淡出
 是精确的),报 info。⚠️ 在引擎里给这些部件的父节点加 `UIOpacity` 淡出,a 同样乘不到 rgb —— 要淡就动 slot 颜色。
 
+## 7.5 Unity → Cocos(2026-11-15)
+
+```bash
+pnpm from-unity <Unity 角色目录> --to cocos [--out 目录] [--ppu 100] [--skin 初始皮肤] [--color-space linear|gamma] [--isolate auto|on|off]
+```
+
+Unity 角色(我们导过去又改过的,或别人做的)按 Unity 的规则读成中转模型([UNITY-2D.md](UNITY-2D.md) 第 16 节),再交给这里的写出器 ——
+和 `pnpm cocos` 是同一个 `exportToCocos`,产物、运行时脚本、`--isolate` 都一样。⚠️ Unity 那边每个 sprite 都带自己的网格轮廓,读回来全是
+mesh,所以 Unity → Cocos 的部件基本都走 `AnimatorGoMesh`(MX2_cat:Spine 直出 15 个网格,绕 Unity 一圈 18 个),不是零脚本。
+Unity 表达不了、导出时已经丢了的东西(斜切、两色染色……)读回来也没有;约束在导到 Unity 时烘成了关键帧,读回来是那些键。
+
+验证:端到端测试的样本里四个带 `viaUnity`(MX2_cat、blackrichwoman 6 套皮肤、customer_1 加权网格 deform、Easter_card 遮罩 + 绘制顺序)——
+先导到 Unity、读回来、再导 Cocos,下面第 8 节的每一条照样成立(参照是读回来的那份骨架,它对不对由 `readUnity.test.ts` 按 Unity 的规则管)。
+探针里(Web)MX2_cat 两条路的画面逐帧比:Unity → Cocos 和 Spine → Cocos 在 61 万像素里最多 2 个像素差超过 48/255。
+
 ## 8. 端到端测试(`src/spine-convert/cocos/export.test.ts`)
 
 把写出的 prefab 和 `.anim` 读回来,**按 Cocos 的规则**(`cocosEval.ts`:节点矩阵、UITransform 矩形、active 链、Sorting2D 先后、
 轨道求值)算每个 Sprite 画在哪、每个网格 / 遮罩的顶点在哪(**import 运行时那份蒙皮代码** `tools/cocos/runtime/AnimatorGoSkinning.ts`
-按骨骼节点的世界矩阵算)、谁被哪个遮罩裁,哪些亮着、先后、颜色,和 Spine 的求值比。样本:MX2_cat 4.1 / 3.8(两版贝塞尔)+ MC2 的
+按骨骼节点的世界矩阵算)、谁被哪个遮罩裁,哪些亮着、先后、颜色,和 Spine 的求值比。样本:MX2_cat 4.1 / 3.8(两版贝塞尔)+ wave(path 约束烘成关键帧 + 改挂)+ 四个绕 Unity 一圈的(第 7.5 节)+ MC2 的
 BBQ_grill(100 个 region、换图)、blackrichwoman(6 套皮肤)、customer_1(加权网格 deform)、Female staff(linkedmesh)、
 Easter_card(遮罩 + deform + 绘制顺序)。查:setup 和每个关键帧 / 中点的四角 / 顶点(0.05 像素),显隐,先后,谁被裁(按 Spine 的
 绘制循环模拟:遇到挂着遮罩的 slot 开始、画完 endSlot 结束、已经在裁的忽略后来的),颜色,轨道指向的节点 / 组件存在(shape 数也要对),

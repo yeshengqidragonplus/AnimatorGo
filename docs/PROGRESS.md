@@ -392,6 +392,17 @@ IK / transform / path 约束以前三个引擎都没转(受约束的骨骼停在
 - 没做的:path 的非匀速 / 间距 fixed / 方向 chain(没样本,报 loss);局部空间的 transform 约束做了但没对照过(没样本);
   非默认继承仍是近似;皮肤专属的约束按初始皮肤烘一份
 
+### ✅ Unity → Cocos(2026-11-15)
+
+```bash
+pnpm from-unity <Unity 角色目录> --to cocos [--out 目录] [--ppu 100] [--skin 初始皮肤] [--isolate auto|on|off]
+```
+
+读取器(Unity → 中转模型)和 Cocos 写出器都是现成的,这次是把两段接起来:CLI 加 `--to cocos`,落盘和拷运行时脚本的代码从 `cocosExport.ts`
+抽到 `cli/cocosOutput.ts` 两边共用。端到端测试加了四个绕 Unity 一圈的样本(44 条全过);探针里 MX2_cat 两条路的画面逐像素比过。
+见 [COCOS.md](COCOS.md) 第 7.5 节。**四个格式里现在通的路**:Spine → Unity / Godot / Cocos,Unity → Spine JSON / Godot / Cocos,
+Spine 3.8 ⇄ 4.1;Godot / Cocos 当来源的没做。
+
 ### ✅ Unity 产物 → 中转模型 → Godot(2026-10-08)
 
 ```bash

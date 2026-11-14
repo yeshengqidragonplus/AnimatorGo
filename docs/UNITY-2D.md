@@ -751,9 +751,10 @@ mesh 各帧的顶点、pivot、绑定都跟着图走,换 sprite 换不动网格;
   换图关键帧的那一刻 —— `.anim` 的时间写 7 位小数,0.53333336 写成了 0.5333334(晚 4×10⁻⁸ 秒),肉眼不可见。
   ⚠️ 比对时采样时刻要按 C# 的 float 算(`clip.length * i / steps`),用 double 算会在关键帧边界上多出几个假的不一致
 
-## 16. 读回:Unity 角色 → Spine / Godot(`src/spine-convert/unity-import/`)
+## 16. 读回:Unity 角色 → Spine / Godot / Cocos(`src/spine-convert/unity-import/`)
 
-用途:角色导到 Unity、**在 Unity 里改过之后**再转到 Godot(或 Spine JSON);也读别人在 Unity 里做的 2D 角色。
+用途:角色导到 Unity、**在 Unity 里改过之后**再转到 Godot / Cocos(或 Spine JSON);也读别人在 Unity 里做的 2D 角色。
+读出来的是中转模型,后面接哪个写出器都行:`pnpm from-unity --to godot|cocos|json`(Cocos 是 2026-11-15 接上的)。
 这不是往返编辑 —— 读回来的是 Unity 那一份,Spine 有而 Unity 没有的东西(shear、两色染色……)导出时已经报过丢失,
 读回来也不会有;约束导出时烘成了关键帧,读回来是那些键,不是约束。
 

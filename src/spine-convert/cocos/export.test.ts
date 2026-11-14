@@ -14,6 +14,8 @@ import { BOUNDARY_TYPE, RUNTIME_SCRIPTS } from '../../cocos/ids.ts'
 import { fromJson } from '../../spine-format/json/fromJson.ts'
 import { clipCovers, clipMesh, createClipBuffers, skinVertices, triangulate } from '../../../tools/cocos/runtime/AnimatorGoSkinning.ts'
 import { exportToCocos, type AttachmentNode } from './export.ts'
+import { exportToUnity } from '../unity/export.ts'
+import { importUnity } from '../unity-import/readUnity.ts'
 import { loadCocosScene, parseClip } from './cocosEval.ts'
 
 /**
@@ -29,7 +31,11 @@ const PAGE = 'res/spine/4.1/MX2_cat.png'
 const hasAssets = [SKELETON, ATLAS, PAGE].every(existsSync)
 
 const MC2 = 'E:/UnityProject/MergeCooking2/MergeCooking2/Assets/Export/Spine/NewSpine'
-const SAMPLES: { label: string; skel: string; atlas: string }[] = [
+/**
+ * `viaUnity`:**Unity → Cocos**(`pnpm from-unity … --to cocos` 走的那条路)。样本先导到 Unity、再按 Unity 的规则读回来
+ * (读得对不对由 unity-import/readUnity.test.ts 管),从读回来的骨架导 Cocos —— 下面每一条照样成立,参照是读回来的那份骨架
+ */
+const SAMPLES: { label: string; skel: string; atlas: string; viaUnity?: true }[] = [
   { label: 'MX2_cat 4.1', skel: SKELETON, atlas: ATLAS },
   { label: 'MX2_cat 3.8', skel: 'res/spine/3.8/MX2_cat.skel.bytes', atlas: 'res/spine/3.8/MX2_cat.atlas.txt' },
   { label: 'BBQ_grill(100 个 region、换图)', skel: `${MC2}/BBQ/BBQ_grill.skel.bytes`, atlas: `${MC2}/BBQ/BBQ_grill.atlas.txt` },
@@ -38,6 +44,10 @@ const SAMPLES: { label: string; skel: string; atlas: string }[] = [
   { label: 'Female staff(linkedmesh)', skel: `${MC2}/Customer12/Female staff.skel.bytes`, atlas: `${MC2}/Customer12/Female staff.atlas.txt` },
   { label: 'Easter_card(遮罩 + deform + 绘制顺序)', skel: `${MC2}/CardCollectMain/Easter_card.skel.bytes`, atlas: `${MC2}/CardCollectMain/Easter_card.atlas.txt` },
   { label: 'wave(path 约束烘成关键帧 + 改挂,每顶点最多 8 根骨骼)', skel: `${MC2}/wave/wave.skel.bytes`, atlas: `${MC2}/wave/wave.atlas.txt` },
+  { label: 'Unity → Cocos:MX2_cat 4.1(图片部件 + 网格 + 烘过的约束)', skel: SKELETON, atlas: ATLAS, viaUnity: true },
+  { label: 'Unity → Cocos:blackrichwoman(6 套皮肤)', skel: `${MC2}/Customer11/blackrichwoman.skel.bytes`, atlas: `${MC2}/Customer11/blackrichwoman.atlas.txt`, viaUnity: true },
+  { label: 'Unity → Cocos:customer_1(加权网格 deform)', skel: `${MC2}/Customer1/customer_1.skel.bytes`, atlas: `${MC2}/Customer1/customer_1.atlas.txt`, viaUnity: true },
+  { label: 'Unity → Cocos:Easter_card(遮罩 + deform + 绘制顺序)', skel: `${MC2}/CardCollectMain/Easter_card.skel.bytes`, atlas: `${MC2}/CardCollectMain/Easter_card.atlas.txt`, viaUnity: true },
 ]
 
 /** 关键帧时刻(含 deform / sequence 的帧)和相邻关键帧的中点 */
@@ -56,11 +66,20 @@ function sampleTimesOf(anim: AnimationData): number[] {
  * 样本不在(res/ 是 gitignore 掉的;MergeCooking2 是本机的)就 ENOENT,整个文件「no tests」。
  */
 function exportSample(sample: (typeof SAMPLES)[number]) {
-  const part0 = readSkeletonPart(new Uint8Array(readFileSync(sample.skel)))
-  const atlas = parseAtlas(readFileSync(sample.atlas, 'utf8'))
+  let part0 = readSkeletonPart(new Uint8Array(readFileSync(sample.skel)))
+  let atlas = parseAtlas(readFileSync(sample.atlas, 'utf8'))
   const dir = sample.atlas.slice(0, sample.atlas.lastIndexOf('/'))
-  const sources = new Map<string, Image>(atlas.pages.map((p) => [p.name, decodePng(new Uint8Array(readFileSync(`${dir}/${p.name}`)))]))
-  const result = exportToCocos(part0, atlas, sources, { name: 'sample' })
+  let sources: ReadonlyMap<string, Image> = new Map<string, Image>(atlas.pages.map((p) => [p.name, decodePng(new Uint8Array(readFileSync(`${dir}/${p.name}`)))]))
+  let skin: string | null = null
+  if (sample.viaUnity === true) {
+    const unity = exportToUnity(part0, atlas, sources, { name: 'x', pixelsPerUnit: 100, renderPipeline: 'urp' })
+    const imported = importUnity(new Map(unity.files.map((f) => [f.path, f.content])), { pixelsPerUnit: 100 })
+    part0 = fromJson(imported.json)
+    atlas = imported.atlas
+    sources = imported.sources
+    skin = imported.initialSkin
+  }
+  const result = exportToCocos(part0, atlas, sources, { name: 'sample', ...(skin === null ? {} : { skin }) })
   const files = new Map(result.files.map((f) => [f.path, f.content]))
   const scene = loadCocosScene(files, 'sample.prefab')
   // 参照用导出器实际导出的那份骨架:约束已经烘成关键帧(烘得对不对由 prepare.test.ts / constraints.oracle.test.ts 管)、linkedmesh 已展开
