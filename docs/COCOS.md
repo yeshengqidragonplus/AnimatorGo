@@ -193,7 +193,7 @@ fetch('http://127.0.0.1:8082/save?name=x.png', { method: 'POST', body })
 2026-11-04 看过:MX2_cat、Easter_card、BBQ_grill、blackrichwoman 四个样本各两条动画四个时刻,位置 / 换图 / 先后都对;
 2026-11-06 脚本组件:Easter_card(41 个网格 + 14 个被遮的图片部件 + 1 个遮罩)、customer_1(加权网格 deform,闭眼看得见)、
 MX2_cat 各两条动画四个时刻,网格、deform、遮罩都对;组件关掉再开、节点 active 切一下再截,几何不坏;每个角色 1 个 draw call
-(multiply 混合的 slot 要单独一批,Easter_card 是 3 个)。像素级和 Unity 的渲染工具逐帧比还没做(采集端有了,渲染工具还没写)。
+(multiply 混合的 slot 要单独一批,Easter_card 是 3 个)。像素级和 Unity 的渲染工具逐帧比**不做**(2026-11-14 定,理由见 DECISIONS.md「黄金测试」的复议)。
 
 **原生(JSB)也能在本机验,不用装 Visual Studio**:编辑器自带编好的原生模拟器
 `resources/resources/3d/engine/native/simulator/Release/SimulatorApp-Win32.exe`(就是 JSB 运行时,C++ 批处理和真机同一份)。
