@@ -3,6 +3,7 @@ import { basename, dirname, extname, join, relative, resolve } from 'node:path'
 import { readSkeletonPart, type SpineMajor } from '../spine-format/binary/readSkeleton.ts'
 import { writeSkeleton } from '../spine-format/binary/writeSkeleton.ts'
 import { convertSkeleton, jsonIssues } from '../spine-convert/skel/convert.ts'
+import { atlasPageNames, downgradeAtlas } from '../spine-convert/skel/atlasFormat.ts'
 import { toJsonText } from '../spine-format/json/toJson.ts'
 import { fromJsonText } from '../spine-format/json/fromJson.ts'
 import type { ConversionIssue } from '../spine-convert/types.ts'
@@ -16,13 +17,15 @@ import { planConvertNames } from './outputNames.ts'
  * ```
  *
  * **不会覆盖输入文件** —— 默认写到 `<输入目录>_converted`。
- * 同名的 `.atlas` / `.png` 会一并复制过去,让产物可以直接使用。
+ * 同名的图集和它每一页的贴图会一并带过去,让产物可以直接使用。贴图原样复制;图集在降级(`--to 3.8`)时
+ * 从 4.0 起的新写法改成 3.8 的运行时读得了的旧写法(`spine-convert/skel/atlasFormat.ts`),升级时原样复制。
  */
 
 const SKEL_SUFFIXES = ['.skel', '.skel.bytes']
 const JSON_SUFFIX = '.json'
-/** 图集与贴图不随版本变化,直接复制 */
-const COMPANION_SUFFIXES = ['.atlas', '.atlas.txt', '.png']
+/** 骨架旁边同名的图集;贴图是图集每一页点名的那些,外加同名的那一张 */
+const ATLAS_SUFFIXES = ['.atlas', '.atlas.txt']
+const TEXTURE_SUFFIX = '.png'
 
 type OutputFormat = 'skel' | 'json' | 'same'
 
@@ -171,7 +174,36 @@ function convertFile(file: string, options: Options, baseDir: string, target: { 
   const result = convertSkeleton(part, options.to, options.targetVersion)
   const converted = result.part
   // 写成 JSON 另有 JSON 表达不了的东西(重复时间轴),与版本转换无关,同版本转格式也要报
-  const issues = asJson ? [...result.issues, ...jsonIssues(converted)] : result.issues
+  const issues = asJson ? [...result.issues, ...jsonIssues(converted)] : [...result.issues]
+
+  // 图集和贴图跟着骨架走。贴图原样复制;图集的内容不随版本变,但 4.0 换了文本的写法、3.8 的运行时只认旧的 ——
+  // 降级时把新写法改成旧写法(不改的话骨架转对了也加载不了)。升级不用动:4.x 的运行时两种都读。
+  // 贴图不只是同名的那一张:图集分了几页的,每一页的贴图都要带上(第二页起文件名和骨架不一样)
+  const base = skeletonBaseName(file)
+  const companions: { source: string; name: string; text: string | null }[] = []
+  for (const suffix of ATLAS_SUFFIXES) {
+    const source = join(dirname(file), base + suffix)
+    if (!existsSync(source)) continue
+    const text = readFileSync(source, 'utf-8')
+    let rewritten: string | null = null
+    if (options.to === '3.8') {
+      const atlas = downgradeAtlas(text)
+      if (atlas.changed) {
+        rewritten = atlas.text
+        issues.push({ level: 'info', path: 'atlas', message: '图集是 4.0 起的新写法,3.8 的运行时读不了,已改成旧写法(内容不变)' }, ...atlas.issues)
+      }
+    }
+    companions.push({ source, name: base + suffix, text: rewritten })
+    for (const page of atlasPageNames(text)) {
+      // 只带图集旁边的贴图:页名带路径的(指到别的目录)不跟着搬,免得写到输出目录外面去
+      if (basename(page) !== page) continue
+      const texture = join(dirname(file), page)
+      if (existsSync(texture) && !companions.some((c) => c.source === texture)) companions.push({ source: texture, name: page, text: null })
+    }
+  }
+  // 没有图集(或者图集没列出来)时,同名的贴图照旧带上
+  const sameName = join(dirname(file), base + TEXTURE_SUFFIX)
+  if (existsSync(sameName) && !companions.some((c) => c.source === sameName)) companions.push({ source: sameName, name: base + TEXTURE_SUFFIX, text: null })
 
   // 立刻回读一遍 —— 与其产出一个坏文件,不如当场失败
   let output: Uint8Array | string
@@ -195,17 +227,16 @@ function convertFile(file: string, options: Options, baseDir: string, target: { 
 
   if (!options.dryRun) {
     // 换了格式就换扩展名,否则沿用原文件名(同目录下换完撞名的另起名,见 planConvertNames)
-    const base = skeletonBaseName(file)
     const targetPath = join(options.out, dirname(rel), target.name)
     mkdirSync(dirname(targetPath), { recursive: true })
     writeFileSync(targetPath, output)
 
-    // 图集与贴图不随版本变化,一并复制,让产物可直接使用
-    for (const suffix of COMPANION_SUFFIXES) {
-      const companion = join(dirname(file), base + suffix)
-      if (existsSync(companion)) {
-        copyFileSync(companion, join(dirname(targetPath), base + suffix))
-      }
+    // 图集与贴图一并带过去,让产物可直接使用
+    for (const companion of companions) {
+      const to = join(dirname(targetPath), companion.name)
+      mkdirSync(dirname(to), { recursive: true })
+      if (companion.text === null) copyFileSync(companion.source, to)
+      else writeFileSync(to, companion.text)
     }
   }
 

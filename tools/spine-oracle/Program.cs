@@ -13,10 +13,17 @@
 // (验「约束烘成关键帧」:烘出来的键在整帧上和原动画一致,两帧之间是线性插值)。
 // 皮肤:不套皮肤导一份;带「皮肤专属的骨骼 / 约束」的皮肤再各导一份(最多两套)—— 这些约束只在套了那套皮肤时生效。
 // ⚠️ 没启用的骨骼(皮肤专属、当前皮肤里没有)不会被更新,矩阵是 0 或者上一套皮肤留下的旧值 —— `active` 里标了,比的时候跳过。
+//
+// 另一个模式:只读图集,把运行时读出来的每个区域导出来(验图集的版本转换,src/spine-convert/skel/atlasFormat.ts)——
+//   … -- --atlas <输出文件> <清单文件>
+// 清单文件一行一个 .atlas / .atlas.txt。输出一个 JSON 数组,每个图集一项:读不进来的带 error,读进来的列出每个区域
+// (名字、所在页的名字 / 尺寸 / 格式 / 过滤 / 平铺、x y、宽高、uv、裁剪偏移、原始尺寸、旋转、序号)。
+// 两个版本的运行时字段不全一样,按名字取、没有的写 null,比的时候只比两边都有的。
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using Spine;
@@ -124,7 +131,86 @@ static class Program {
 		return sb.ToString();
 	}
 
+	// ── 图集模式 ──
+
+	/** 一个值写成 JSON:数字、布尔、字符串、枚举(写名字)、数组 */
+	static string Json (object v) {
+		if (v == null) return "null";
+		if (v is bool) return (bool)v ? "true" : "false";
+		if (v is string) return Quote((string)v);
+		if (v is Enum) return Quote(v.ToString());
+		if (v is Array) {
+			var sb = new StringBuilder("[");
+			foreach (object item in (Array)v) {
+				if (sb.Length > 1) sb.Append(',');
+				sb.Append(Json(item));
+			}
+			return sb.Append(']').ToString();
+		}
+		if (v is float) return F((float)v);
+		if (v is IConvertible) return Convert.ToDouble(v, CultureInfo.InvariantCulture).ToString("R", CultureInfo.InvariantCulture);
+		return Quote(v.ToString());
+	}
+
+	/** 按名字取公开的字段 / 属性;这个版本的运行时没有就是 null */
+	static object Member (object o, string name) {
+		if (o == null) return null;
+		const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy;
+		FieldInfo field = o.GetType().GetField(name, flags);
+		if (field != null) return field.GetValue(o);
+		PropertyInfo property = o.GetType().GetProperty(name, flags);
+		return property != null && property.GetIndexParameters().Length == 0 ? property.GetValue(o, null) : null;
+	}
+
+	static readonly string[] RegionMembers = {
+		"x", "y", "width", "height", "u", "v", "u2", "v2", "offsetX", "offsetY", "originalWidth", "originalHeight",
+		"packedWidth", "packedHeight", "rotate", "degrees", "index", "splits", "pads",
+	};
+	static readonly string[] PageMembers = { "name", "width", "height", "format", "minFilter", "magFilter", "uWrap", "vWrap", "pma" };
+
+	static int DumpAtlases (string[] args) {
+		if (args.Length < 3) {
+			Console.Error.WriteLine("用法:--atlas <输出文件> <清单文件>");
+			return 2;
+		}
+		var sb = new StringBuilder("[\n");
+		int done = 0, failed = 0;
+		foreach (string line in File.ReadAllLines(args[2])) {
+			string path = line.Trim();
+			if (path.Length == 0) continue;
+			if (done + failed > 0) sb.Append(",\n");
+			sb.Append("{\"source\":").Append(Quote(path.Replace('\\', '/')));
+			try {
+				var atlas = new Atlas(path, new NullTextureLoader());
+				sb.Append(",\"regions\":[");
+				int count = 0;
+				foreach (AtlasRegion region in atlas) {
+					if (count++ > 0) sb.Append(',');
+					sb.Append("{\"name\":").Append(Quote(region.name));
+					foreach (string member in RegionMembers) sb.Append(",\"").Append(member).Append("\":").Append(Json(Member(region, member)));
+					object page = Member(region, "page");
+					sb.Append(",\"page\":{");
+					for (int i = 0; i < PageMembers.Length; i++) {
+						if (i > 0) sb.Append(',');
+						sb.Append('"').Append(PageMembers[i]).Append("\":").Append(Json(Member(page, PageMembers[i])));
+					}
+					sb.Append("}}");
+				}
+				sb.Append("]}");
+				done++;
+			} catch (Exception e) {
+				sb.Append(",\"error\":").Append(Quote(e.Message)).Append('}');
+				failed++;
+			}
+		}
+		sb.Append("\n]\n");
+		File.WriteAllText(args[1], sb.ToString(), new UTF8Encoding(false));
+		Console.WriteLine("读了 " + done + " 个图集,读不进来 " + failed + " 个 → " + args[1]);
+		return 0;
+	}
+
 	static int Main (string[] args) {
+		if (args.Length > 0 && args[0] == "--atlas") return DumpAtlases(args);
 		if (args.Length < 2) {
 			Console.Error.WriteLine("用法:<输出目录> <清单文件> [每条动画最多几个时刻]");
 			return 2;
