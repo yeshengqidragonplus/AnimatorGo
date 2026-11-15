@@ -3,6 +3,7 @@ import type { AnimationData, Timeline } from '../../spine-format/binary/readAnim
 import { IssueCollector, type ConversionIssue } from '../types.ts'
 import { curveValuesOf, toAbsoluteBezier, toNormalizedBezier } from '../../spine-format/bezier.ts'
 import { sequenceFrameAt, sequenceRegionName } from '../../spine-eval/sequence.ts'
+import { rotationTurns38 } from '../../spine-eval/pose.ts'
 import { describeTimeline, DUPLICATE_TIMELINE_MESSAGE, lastPerProperty } from '../../spine-format/duplicateTimelines.ts'
 
 /**
@@ -13,16 +14,21 @@ import { describeTimeline, DUPLICATE_TIMELINE_MESSAGE, lastPerProperty } from '.
  *
  * | 项目 | 升级 3.8 → 4.x | 降级 4.x → 3.8 |
  * |---|---|---|
- * | 文件头 hash | 字符串 → 8 字节(重算) | 反之 |
+ * | 文件头 hash | 字符串 → 8 字节(置零) | 8 字节 → 空字符串(不能是 null,3.8 的运行时读不了) |
  * | slot 颜色时间轴 | 打包 int → 分通道字节 | 反之 |
  * | 贝塞尔曲线 | 一条**归一化** → 每分量一条**绝对** | 反之,N 条取一条,可能有损 |
  * | bezierCount | 需要算出来 | 丢弃 |
+ * | **rotate 时间轴** | **差到 180° 以上的键展开成连续的角度** | **3.8 表达不了的段中间插键** |
  * | 单轴时间轴 | —— | **3.8 没有,需合成或丢弃** |
  * | sequence | 无 → null | **有则丢失** |
  *
  * ⚠️ 贝塞尔那一行不是「复制」那么简单 —— **两版的控制点坐标系不同**,
  * 3.8 是归一化的百分比,4.x 是绝对的时间与取值。照抄过去动画照播,
  * 但所有缓动都会变形。见 [bezier.ts](../../spine-format/bezier.ts)。
+ *
+ * ⚠️ rotate 那一行是**运行时的求值规则**不同,不是文件写法不同:3.8 相邻两帧之间走最短路径,4.x 写多少转多少。
+ * 值照抄的话文件合法、动画照播,只是个别骨骼多转一圈 / 反着转。见下面「旋转」一节和 docs/CONSTRAINTS.md 第 5 节。
+ * 带这种键的时间轴往返不再逐值相同(播放等价)。
  *
  * 见 [docs/SPINE-BINARY.md](../../../docs/SPINE-BINARY.md)。
  */
@@ -125,13 +131,18 @@ function expandCurves(
  * 代表分量取**取值变化最大**的那个:首尾取值相同的分量归一化没有意义,
  * 拿它当代表会把曲线丢成一条直线。
  *
- * `report` 每条时间轴只调一次 —— 逐帧报会刷屏,而用户关心的是
+ * ⚠️ **首尾取值相同、中间有起伏的段 3.8 表达不了**:3.8 的曲线是「百分比 × 首尾差值」,差值为 0 怎么画都不动;
+ * 4.x 的控制点是绝对取值,两个一样的键之间可以鼓出去再回来(真实骨架里不少:magician 的 hand_L4 在 0° → 0° 之间摆到 44°)。
+ * rotate 的这种段进来之前已经插键拆开了(`splitRotations`),别的时间轴还没做 —— 那一段变成不动,报 `flattened`。
+ *
+ * `report` / `flattened` 每条时间轴只调一次 —— 逐帧报会刷屏,而用户关心的是
  * 「哪条时间轴受影响」,不是「第几帧」。
  */
 function collapseCurves(
   kind: string,
   frames: readonly Record<string, unknown>[],
   report: () => void,
+  flattened: () => void,
 ): Record<string, unknown>[] {
   return frames.map((frame, i) => {
     if (frame['curve'] !== 'bezier') return frame
@@ -148,6 +159,7 @@ function collapseCurves(
     const t0 = frame['time'] as number
     const t1 = next!['time'] as number
     const normalized = beziers.map((b, c) => toNormalizedBezier(b, t0, from[c] ?? 0, t1, to[c] ?? 0))
+    if (beziers.some((b, c) => isBump(from[c] ?? 0, to[c] ?? 0, b))) flattened()
 
     let best = 0
     let bestSpan = -1
@@ -182,9 +194,162 @@ function onceReporter(issues: IssueCollector, where: string, message: string): (
 const CURVE_COLLAPSE_MESSAGE =
   '各分量的贝塞尔曲线形状不同,3.8 每条时间轴只能存一条,已取取值变化最大的那个分量'
 
+const CURVE_FLAT_MESSAGE =
+  '首尾取值相同的贝塞尔段在 4.x 里中间有起伏,3.8 的曲线是「百分比 × 首尾差值」表达不了 —— 这一段在 3.8 里不动'
+
+/** 控制点离首尾取值不到这么多的当它是平的(度 / 像素 / 0..1 的 mix 和颜色) */
+const CURVE_FLAT_EPS = 1e-3
+
+/** 首尾取值相同(3.8 里差值为 0)、控制点却不在这个值上:中间有起伏的贝塞尔段。`bezier` 是 4.x 的绝对控制点 */
+function isBump(from: number, to: number, bezier: readonly number[]): boolean {
+  return Math.abs(to - from) <= 1e-9 && Math.max(Math.abs(bezier[1]! - from), Math.abs(bezier[3]! - from)) > CURVE_FLAT_EPS
+}
+
+// ─── 旋转 ────────────────────────────────────────────────────────────────────
+//
+// ⚠️ 两个版本的运行时对 rotate 时间轴的求值不一样(拿两边的运行时实测的,见 docs/CONSTRAINTS.md 第 5 节):
+//
+//   3.8  相邻两帧之间走最短路径 —— 差值折到 [−180°, 180°) 再插值,曲线作用在折过的差值上
+//   4.x  不折,关键帧写多少转多少
+//
+// 值照抄的话文件合法、动画照播,但差到 180° 以上的两帧在另一个版本里多转一圈 / 反着转。
+// 所以这是版本之间真正变了的东西,两个方向都要改写;只动有这种键的时间轴,别的原样透传。
+
+const ROTATE_UNWRAP_MESSAGE =
+  '相邻两帧差到 180° 以上:3.8 走最短路径、4.x 写多少转多少,关键帧已改写成连续的角度(播放等价,数值不再和原文件逐值相同)'
+
+/**
+ * 升级:3.8 的 rotate 时间轴展开成连续的角度 —— 每一步 = 3.8 运行时实际转过的角度。没有要改的返回 null。
+ *
+ * 做法是给关键帧的值加整圈(±360° 的倍数),朝向不变;换算贝塞尔要在这之后(绝对控制点按展开后的取值算)。
+ * 阶梯键到下一帧是跳变、不插值,不用展开:下一帧照原值写,再往后的键接着它算 —— 整圈的偏移在这里归零,改动不往后拖。
+ * 引擎导出那边同一件事在 prepare.ts 的 `unwrapRotations`(跨阶梯也展开,给只会直接插值的引擎用)。
+ */
+function unwrapRotate38(frames: readonly Record<string, unknown>[]): Record<string, unknown>[] | null {
+  let changed = false
+  let offset = 0
+  const out = frames.map((f, i) => {
+    if (i === 0) return f
+    const previous = frames[i - 1]!
+    if (previous['curve'] === 'stepped') offset = 0
+    else offset -= 360 * rotationTurns38(Number(previous['value']), Number(f['value']))
+    if (offset === 0) return f
+    changed = true
+    return { ...f, value: Number(f['value']) + offset }
+  })
+  return changed ? out : null
+}
+
+/** 降级插键时每一步最多转这么多度 —— 比 180° 留出余量:float32 的舍入,以及正好 180° 的一步 3.8 是按 −180° 转的 */
+const ROTATE_SPLIT_LIMIT = 175
+/** 一段贝塞尔最多拆成这么多截;还压不进去的(取值不是有限数之类)报 loss */
+const ROTATE_SPLIT_MAX = 256
+
+const mix = (p: number, q: number, s: number): number => p + (q - p) * s
+
+/** 三次贝塞尔(四个控制值)在参数 [from, to] 上那一截的四个控制值 —— 同一条曲线,只是重新参数化,不是近似 */
+function subCubic(p: readonly [number, number, number, number], from: number, to: number): [number, number, number, number] {
+  // 极形式(blossom):三层 de Casteljau 各用一个参数
+  const blossom = (u: number, v: number, w: number): number => {
+    const q0 = mix(p[0], p[1], u)
+    const q1 = mix(p[1], p[2], u)
+    const q2 = mix(p[2], p[3], u)
+    return mix(mix(q0, q1, v), mix(q1, q2, v), w)
+  }
+  return [blossom(from, from, from), blossom(from, from, to), blossom(from, to, to), blossom(to, to, to)]
+}
+
+/**
+ * 降级:4.x 的 rotate 时间轴里 3.8 表达不了的段,中间插键拆开。两种:
+ *
+ * - **相邻两帧差到 180° 以上**(3.8 一定走近路):把每一步压到 180° 以内
+ * - **首尾取值相同、中间有起伏的贝塞尔段**(3.8 的曲线是「百分比 × 首尾差值」,差值为 0 就不动):拆到每一截的首尾不一样
+ *
+ * 怎么拆:
+ *
+ * - 线性段:按时间均分,插在直线上 —— 和原来逐点相同
+ * - 贝塞尔段:把这条三次曲线按参数均分成几截(`subCubic`),每截还是一条三次曲线,首尾就是插进去的键 —— 曲线本身不变。
+ *   先按「刚好够」的截数试,缓动把大半的角度挤在中间一截时不够,往上加
+ * - 阶梯段:跳变,不插值,不用动
+ *
+ * 出来的还是 4.x 的形状(绝对控制点),后面照常走 `collapseCurves` 归一化。`wide` / `bumps` 是两种情况各插了几个键;
+ * `failed` 是拆不开、只好照抄的段数(调用方报 loss)。
+ *
+ * ⚠️ 运行时的贝塞尔是折线近似(每条曲线 10 截)。一条曲线拆成 n 条之后是 10n 截,比原来贴得更紧 —— 所以拆过的段在
+ * 3.8 运行时里和 4.x 运行时里**不是逐点相同**,差的就是 4.x 那 10 截折线离真曲线的距离(转得越多、缓动越猛差得越多)。
+ * 按精确曲线求值两边一致;和本项目导出到引擎用精确曲线是同一个取舍。
+ */
+function splitRotations(frames: readonly Record<string, unknown>[]): { frames: Record<string, unknown>[]; wide: number; bumps: number; failed: number } {
+  const out: Record<string, unknown>[] = []
+  let wide = 0
+  let bumps = 0
+  let failed = 0
+  frames.forEach((frame, i) => {
+    const next = frames[i + 1]
+    if (next === undefined || frame['curve'] === 'stepped') {
+      out.push(frame)
+      return
+    }
+    const t0 = Number(frame['time'])
+    const t1 = Number(next['time'])
+    const v0 = Number(frame['value'])
+    const v1 = Number(next['value'])
+    const bezier = frame['curve'] === 'bezier' ? ((frame['beziers'] as number[][] | undefined)?.[0] ?? null) : null
+    // 3.8 的运行时会把这一步折掉 = 差到 180° 以上
+    const folds = rotationTurns38(v0, v1) !== 0
+    const bump = !folds && bezier !== null && isBump(v0, v1, bezier)
+    if ((!folds && !bump) || !(t1 > t0)) {
+      out.push(frame)
+      return
+    }
+    const least = Math.max(2, Math.ceil(Math.abs(v1 - v0) / ROTATE_SPLIT_LIMIT))
+    // 没有曲线数据的当线性(直线也是一条三次曲线:控制点在三等分处)
+    const times: [number, number, number, number] = bezier === null ? [t0, mix(t0, t1, 1 / 3), mix(t0, t1, 2 / 3), t1] : [t0, bezier[0]!, bezier[2]!, t1]
+    const values: [number, number, number, number] = bezier === null ? [v0, mix(v0, v1, 1 / 3), mix(v0, v1, 2 / 3), v1] : [v0, bezier[1]!, bezier[3]!, v1]
+
+    let pieces: Record<string, unknown>[] | null = null
+    for (let count = least; count <= ROTATE_SPLIT_MAX && pieces === null; count++) {
+      const candidate: Record<string, unknown>[] = []
+      let fits = true
+      for (let k = 0; k < count && fits; k++) {
+        const x = subCubic(times, k / count, (k + 1) / count)
+        const y = subCubic(values, k / count, (k + 1) / count)
+        // 首尾用原来的键(一位不差),中间的键是曲线上的点
+        const from = k === 0 ? v0 : y[0]
+        const to = k === count - 1 ? v1 : y[3]
+        const start = k === 0 ? t0 : x[0]
+        const end = k === count - 1 ? t1 : x[3]
+        const step = to - from
+        fits = Number.isFinite(step) && Math.abs(step) <= ROTATE_SPLIT_LIMIT
+          // 文件里的时刻是 float32:两个键不能落到同一个时刻上
+          && Math.fround(end) > Math.fround(start)
+          // 拆出来的这一截自己又是「首尾相同、中间有起伏」的话还是表达不了 —— 换个截数
+          && (bezier === null || !isBump(from, to, [0, y[1], 0, y[2]]))
+        if (!fits) break
+        candidate.push({
+          ...(k === 0 ? frame : { time: start, value: from }),
+          ...(bezier === null ? { curve: 'linear' } : { curve: 'bezier', beziers: [[x[1], y[1], x[2], y[2]]] }),
+        })
+      }
+      if (fits) pieces = candidate
+      // 线性段按「刚好够」的截数一定压得进去;压不进去就是时刻挤不开,再多截也没用
+      if (bezier === null) break
+    }
+    if (pieces === null) {
+      failed++
+      out.push(frame)
+      return
+    }
+    if (folds) wide += pieces.length - 1
+    else bumps += pieces.length - 1
+    out.push(...pieces)
+  })
+  return { frames: out, wide, bumps, failed }
+}
+
 // ─── 时间轴 ──────────────────────────────────────────────────────────────────
 
-function upgradeTimeline(t: Timeline): Timeline {
+function upgradeTimeline(t: Timeline, issues: IssueCollector): Timeline {
   // slot 颜色:打包 int → 分通道字节
   if (t.kind === 'color' || t.kind === 'twoColor') {
     const kind = t.kind === 'color' ? 'slotColor1' : 'slotColor3'
@@ -219,13 +384,23 @@ function upgradeTimeline(t: Timeline): Timeline {
   }
 
   const components = componentsOf(t.kind)
-  const frames = expandCurves(t.kind, t.frames, components)
+  let source = t.frames
+  if (t.kind === 'rotate') {
+    // 先展开、再换算曲线:贝塞尔的绝对控制点要按展开后的取值算(3.8 的曲线作用在折过的差值上)
+    const unwrapped = unwrapRotate38(t.frames)
+    if (unwrapped !== null) {
+      source = unwrapped
+      issues.add('info', `rotate[${t.owner}]`, ROTATE_UNWRAP_MESSAGE)
+    }
+  }
+  const frames = expandCurves(t.kind, source, components)
   return { kind: t.kind, owner: t.owner, frames, bezierCount: countBeziers(frames, components) }
 }
 
 function downgradeTimeline(t: Timeline, issues: IssueCollector): Timeline | null {
   const where = `${t.kind}[${t.owner}]`
   const collapsed = onceReporter(issues, where, CURVE_COLLAPSE_MESSAGE)
+  const flattened = onceReporter(issues, where, CURVE_FLAT_MESSAGE)
 
   // 4.x 的单轴时间轴在 3.8 没有容器 —— 补上中性的另一轴即可无损表达
   const SINGLE_AXIS: Record<string, { kind: string; axis: 'x' | 'y'; neutral: number }> = {
@@ -245,7 +420,7 @@ function downgradeTimeline(t: Timeline, issues: IssueCollector): Timeline | null
       `3.8 没有单轴时间轴,已转成双轴并把另一轴填为中性值 ${single.neutral}`,
     )
     const other = single.axis === 'x' ? 'y' : 'x'
-    const frames = collapseCurves(t.kind, t.frames, collapsed).map((f) => {
+    const frames = collapseCurves(t.kind, t.frames, collapsed, flattened).map((f) => {
       const { value, ...rest } = f
       return { ...rest, [single.axis]: value, [other]: single.neutral }
     })
@@ -263,7 +438,7 @@ function downgradeTimeline(t: Timeline, issues: IssueCollector): Timeline | null
       )
     }
     const twoColor = type === 3 || type === 4
-    const frames = collapseCurves(t.kind, t.frames, collapsed).map((f) => {
+    const frames = collapseCurves(t.kind, t.frames, collapsed, flattened).map((f) => {
       const c = f['color'] as number[]
       // 缺的通道补 255(不透明白),这是 3.8 里的中性值
       const rgba = [c[0] ?? 255, c[1] ?? 255, c[2] ?? 255, type === 5 ? c[0]! : (c[3] ?? 255)]
@@ -286,11 +461,26 @@ function downgradeTimeline(t: Timeline, issues: IssueCollector): Timeline | null
 
   if (t.kind === 'deform') {
     const wrapper = t.frames[0] as Record<string, unknown>
-    const inner = collapseCurves(t.kind, wrapper['frames'] as Record<string, unknown>[], collapsed)
+    const inner = collapseCurves(t.kind, wrapper['frames'] as Record<string, unknown>[], collapsed, flattened)
     return { kind: t.kind, owner: t.owner, frames: [{ ...wrapper, frames: inner }], bezierCount: -1 }
   }
 
-  const frames = collapseCurves(t.kind, t.frames, collapsed)
+  let source = t.frames
+  if (t.kind === 'rotate') {
+    // 先插键、再归一化曲线:插出来的每一截各有各的首尾取值
+    const split = splitRotations(t.frames)
+    source = split.frames
+    if (split.wide > 0) {
+      issues.add('info', where, `相邻两帧差到 180° 以上:4.x 写多少转多少、3.8 一定走最短路径,已在中间插了 ${split.wide} 个键把每一步压到 180° 以内(播放等价)`)
+    }
+    if (split.bumps > 0) {
+      issues.add('info', where, `首尾取值相同、中间有起伏的贝塞尔段:3.8 的曲线是「百分比 × 首尾差值」,差值为 0 就不动了,已在中间插了 ${split.bumps} 个键拆开(播放等价)`)
+    }
+    if (split.failed > 0) {
+      issues.loss(where, `有 ${split.failed} 段 3.8 表达不了、插键也拆不开(两帧挨得太近,或取值不是有限数),照抄了 —— 3.8 里这几段转的方向 / 圈数和 4.x 不一样,或者不动`)
+    }
+  }
+  const frames = collapseCurves(t.kind, source, collapsed, flattened)
   return { kind: t.kind, owner: t.owner, frames, bezierCount: -1 }
 }
 
@@ -301,7 +491,7 @@ function convertAnimation(
 ): AnimationData {
   return issues.scoped(anim.name, () => {
     const timelines = anim.timelines
-      .map((t) => (toMajor === '4.x' ? upgradeTimeline(t) : downgradeTimeline(t, issues)))
+      .map((t) => (toMajor === '4.x' ? upgradeTimeline(t, issues) : downgradeTimeline(t, issues)))
       .filter((t): t is Timeline => t !== null)
     // 时间轴重新生成过(降级会丢 sequence),原文件头里的总数不再对应 —— 丢掉,写 4.x 时现算
     const { timelineCount: _stale, ...rest } = anim
@@ -330,7 +520,7 @@ export function convertSkeleton(
   issues.add('info', 'header.hash', '版本变更后原 hash 失效,已置零(仅用于缓存比对,不影响播放)')
 
   if (toMajor === '4.x') {
-    issues.add('info', 'header', '升级方向:3.8 的每条曲线会复制到各分量上,无损')
+    issues.add('info', 'header', '升级方向:3.8 的每条曲线换算到各分量上、差到 180° 以上的旋转键展开成连续的角度,播放无损')
   } else {
     issues.add('info', 'header', '降级方向:4.x 独有的特性无法完整表达,详见其余条目')
 
@@ -346,7 +536,9 @@ export function convertSkeleton(
     ...part.header,
     major: toMajor,
     version: targetVersion ?? VERSION_STRING[toMajor],
-    hash: toMajor === '4.x' ? '0000000000000000' : null,
+    // ⚠️ 3.8 这边写空字符串,不能写 null:3.8 的运行时(spine-csharp)读到 null 的 hash 直接抛 NullReferenceException,
+    // 整个骨架加载不了(实测:MX2_cat 4.1 → 3.8 的产物就是这样;换成空字符串或任意字符串都能读)
+    hash: toMajor === '4.x' ? '0000000000000000' : '',
   }
 
   const animations = part.animations.map((a) => convertAnimation(a, toMajor, issues))

@@ -281,20 +281,32 @@ export function rotation38(frames: readonly Frame[], t: number): number | null {
   for (let i = 0; i < frames.length - 1; i++) {
     if (t >= Number(frames[i + 1]!['time'])) continue
     const v0 = Number(frames[i]!['value'])
-    const span = Number(frames[i + 1]!['value']) - v0
+    const v1 = Number(frames[i + 1]!['value'])
+    const span = v1 - v0
+    const step = rotationStep38(v0, v1)
     const plain = valueBetween(frames, i, 'value', t, true)
-    if (span < 180 && span >= -180) return plain
-    return v0 + rotationStep38(span) * ((plain - v0) / span)
+    if (step === span) return plain
+    return v0 + step * ((plain - v0) / span)
   }
   return Number(frames[frames.length - 1]!['value'])
 }
 
 /**
- * 3.8 的旋转时间轴相邻两帧之间实际转过的角度:差值折到 [−180, 180)。正好差 180° 的按 −180° 转(顺时针)——
- * Spine 3.8 运行时就是这个取舍,两帧写 0° 和 180° 是顺时针转过去的。
+ * 3.8 的旋转时间轴从关键帧 from 到下一帧 to 实际转过的角度:差值折到 [−180, 180)。正好差 180° 的按 −180° 转(顺时针)——
+ * Spine 3.8 运行时就是这个取舍,两帧写 0° 和 180° 是顺时针转过去的。不用折的原样返回 `to − from`(一位不差,调用方靠这个判断折没折)。
+ *
+ * ⚠️ **折不折按 float32 的差值定** —— 运行时是 float 运算,正好卡在 ±180° 上的两帧按双精度判会判反(拿运行时实测的):
+ * `−0.1 → 179.9` 双精度差 179.9999954(不到 180,不折),float32 差正好 180,运行时是顺时针转的;
+ * `0.7 → −179.3` 双精度差 −180.000003(该折),float32 差正好 −180,运行时不折。
  */
-export function rotationStep38(delta: number): number {
-  return delta - 360 * Math.floor((delta + 180) / 360)
+export function rotationStep38(from: number, to: number): number {
+  const turns = rotationTurns38(from, to)
+  return turns === 0 ? to - from : to - from - 360 * turns
+}
+
+/** 3.8 的运行时从 from 转到 to 时折掉几整圈(整数;0 = 不折):实际转过的角度 = `to − from − 360 × 圈数`。按 float32 判,见 rotationStep38 */
+export function rotationTurns38(from: number, to: number): number {
+  return Math.floor((Math.fround(Math.fround(to) - Math.fround(from)) + 180) / 360)
 }
 
 /** 角度差折到 [−180, 180](约束里混合角度用;正好 ±180° 的不动) */

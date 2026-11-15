@@ -56,7 +56,7 @@ export function unwrapRotations(part: SkeletonPart, issues: IssueCollector): Ske
       const frames = t.frames.map((f, i) => {
         if (i === 0) return f
         const raw = Number(f['value'])
-        const value = previous + rotationStep38(raw - previousRaw)
+        const value = previous + rotationStep38(previousRaw, raw)
         previousRaw = raw
         previous = value
         if (Math.abs(value - raw) < 1e-9) return f
