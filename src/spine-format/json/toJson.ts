@@ -210,6 +210,14 @@ function framesToJson(
   })
 }
 
+/**
+ * 4.x 的单轴时间轴在 JSON 里的键是**全小写**的(translatex / scaley …),和内部的 kind(驼峰)不一样。
+ * 写成驼峰的话运行时不认:spine-csharp 4.1 读到 "translateX" 直接报 Invalid timeline type for a bone,整个文件加载不了(实测)。
+ */
+const SINGLE_AXIS_JSON_KEYS: Record<string, string> = {
+  translateX: 'translatex', translateY: 'translatey', scaleX: 'scalex', scaleY: 'scaley', shearX: 'shearx', shearY: 'sheary',
+}
+
 const BONE_VALUE_NAMES: Record<string, string[]> = {
   rotate: ['value'],
   translate: ['x', 'y'], translateX: ['value'], translateY: ['value'],
@@ -320,7 +328,7 @@ function animationToJson(
       const rename = t.kind === 'rotate' ? { value: ROTATE_VALUE_KEY[is38 ? '3.8' : '4.x'] } : undefined
       // scale 的默认是 1,其余是 0
       const defaults = boneValues.map(() => (t.kind.startsWith('scale') ? 1 : 0))
-      group(bones, boneNames[t.owner] ?? String(t.owner), t.kind, framesToJson(t, is38, boneValues, defaults, rename))
+      group(bones, boneNames[t.owner] ?? String(t.owner), SINGLE_AXIS_JSON_KEYS[t.kind] ?? t.kind, framesToJson(t, is38, boneValues, defaults, rename))
       continue
     }
 

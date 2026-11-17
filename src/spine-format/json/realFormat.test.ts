@@ -80,6 +80,31 @@ describe('4.1 JSON', () => {
     expect(out.animations['flying']).toEqual(flying)
   })
 
+  /**
+   * 这一条的依据是运行时(黑盒):把我们写的 JSON 给 spine-csharp 4.1 读,驼峰的 "translateX" 直接报
+   * `Invalid timeline type for a bone: translateX`,整个骨架加载不了;改成全小写就读得进,姿势和 .skel 的一致。
+   * 骨骼**定义**里的 scaleX / shearX 是驼峰的,只有时间轴的名字是全小写。
+   */
+  it('⭐ 单轴时间轴的键是全小写的 translatex / scaley …(驼峰的运行时不认);以前写出的驼峰读的时候仍认', () => {
+    const drift = {
+      bones: {
+        root: {
+          translatex: [{ value: 3 }, { time: 1, value: 5 }],
+          translatey: [{}, { time: 0.5, value: 50, curve: 'stepped' }, { time: 1 }],
+          scaley: [{ value: 2 }, { time: 1 }],
+          shearx: [{}, { time: 1, value: 10 }],
+        },
+      },
+    }
+    const part = fromJsonText(skeleton4({ drift }))
+    expect(part.animations[0]!.timelines.map((t) => t.kind)).toEqual(['translateX', 'translateY', 'scaleY', 'shearX'])
+    const out = toJson(part) as { animations: Record<string, unknown> }
+    expect(out.animations['drift']).toEqual(drift)
+
+    const camel = { bones: { root: { translateX: [{ value: 3 }, { time: 1, value: 5 }], scaleY: [{ value: 2 }, { time: 1 }] } } }
+    expect(fromJsonText(skeleton4({ camel })).animations[0]!.timelines.map((t) => t.kind)).toEqual(['translateX', 'scaleY'])
+  })
+
   it('sequence 时间轴能写进 .skel 再读回来(二进制:模式与帧号打包在一个 int 里)', () => {
     const part = fromJsonText(skeleton4({ flying }))
     const back = readSkeletonPart(writeSkeleton(part))

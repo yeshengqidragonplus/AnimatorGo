@@ -7,7 +7,7 @@
 //
 // 用法(3.8 的运行时读 3.8 的骨架,4.1 的读 4.x 的,各编一次):
 //   dotnet run --project tools/spine-oracle --artifacts-path <临时目录> -p:SpineCSharp=<…/spine-csharp> -- <输出目录> <清单文件> [每条动画最多几个时刻=24]
-// 清单文件一行一个 .skel / .skel.bytes 的路径;图集取同目录同名的 .atlas.txt / .atlas。
+// 清单文件一行一个 .skel / .skel.bytes 的路径(也可以是 .json,走运行时的 JSON 读取器);图集取同目录同名的 .atlas.txt / .atlas。
 // 每个骨架、每套要比的皮肤写一个 JSON:骨骼名、setup 姿势、每条动画若干时刻的姿势(每根骨骼 a b c d worldX worldY),外加 index.json。
 // 时刻:整段均分的 N 个(多半落在两帧之间 —— 验求解器,连同曲线求值),各自再配一个最近的 30 fps 整帧时刻
 // (验「约束烘成关键帧」:烘出来的键在整帧上和原动画一致,两帧之间是线性插值)。
@@ -227,9 +227,17 @@ static class Program {
 				string atlasPath = FindAtlas(skel);
 				if (atlasPath == null) throw new Exception("找不到图集");
 				var atlas = new Atlas(atlasPath, new NullTextureLoader());
-				var binary = new SkeletonBinary(atlas);
-				binary.Scale = 1;
-				SkeletonData data = binary.ReadSkeletonData(skel);
+				// .json 走运行时的 JSON 读取器(验我们写出的 JSON 运行时认不认),别的当二进制
+				SkeletonData data;
+				if (skel.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) {
+					var json = new SkeletonJson(atlas);
+					json.Scale = 1;
+					data = json.ReadSkeletonData(skel);
+				} else {
+					var binary = new SkeletonBinary(atlas);
+					binary.Scale = 1;
+					data = binary.ReadSkeletonData(skel);
+				}
 				var skeleton = new Skeleton(data);
 				string source = skel.Replace('\\', '/');
 
@@ -240,7 +248,7 @@ static class Program {
 				}
 				string hash;
 				using (var sha = SHA1.Create()) hash = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(source))).Replace("-", "").Substring(0, 8).ToLowerInvariant();
-				string stem = Path.GetFileName(skel).Replace(".skel.bytes", "").Replace(".skel", "");
+				string stem = Path.GetFileName(skel).Replace(".skel.bytes", "").Replace(".skel", "").Replace(".json", "");
 				for (int k = 0; k < skins.Count; k++) {
 					string file = stem + "__" + hash + (k == 0 ? "" : "__skin" + k) + ".json";
 					File.WriteAllText(Path.Combine(outDir, file), Dump(data, skeleton, source, skins[k], maxSamples), new UTF8Encoding(false));

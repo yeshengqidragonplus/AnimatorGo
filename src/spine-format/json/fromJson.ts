@@ -255,6 +255,11 @@ const BONE_VALUE_NAMES: Record<string, { names: string[]; defaults: number[] }> 
   shearY: { names: ['value'], defaults: [0] },
 }
 
+/** JSON 里单轴时间轴的键(全小写)→ 内部的 kind。见 toJson.ts 的 SINGLE_AXIS_JSON_KEYS */
+const SINGLE_AXIS_KINDS: Record<string, string> = {
+  translatex: 'translateX', translatey: 'translateY', scalex: 'scaleX', scaley: 'scaleY', shearx: 'shearX', sheary: 'shearY',
+}
+
 const SLOT_COLOR_TYPE: Record<string, number> = { rgba: 1, rgb: 2, rgba2: 3, rgb2: 4, alpha: 5 }
 const SLOT_COLOR_CHANNELS: Record<number, number> = { 1: 4, 2: 3, 3: 7, 4: 6, 5: 1 }
 
@@ -338,7 +343,9 @@ function animationFromJson(
   // ── 骨骼 ──
   for (const [boneName, byKind] of Object.entries((j['bones'] as Json) ?? {})) {
     const owner = at(names.bones, boneName)
-    for (const [kind, raw] of Object.entries(byKind as Json)) {
+    for (const [key, raw] of Object.entries(byKind as Json)) {
+      // 4.x 的单轴时间轴在 JSON 里是全小写的键(translatex …);驼峰的也认 —— 本工具以前写错过
+      const kind = SINGLE_AXIS_KINDS[key] ?? key
       const shape = BONE_VALUE_NAMES[kind]
       if (shape === undefined) continue
       const rename = kind === 'rotate' && is38 ? { value: 'angle' } : undefined
