@@ -588,7 +588,8 @@ X、Y 的 mix 不一样;sequence;折返的曲线),另外 3 个(chanzi / trolley 
 原文件对 4.1 的运行时也差**同样多** —— 两个运行时彼此一致,是约束求解器(`spine-eval/constraints.ts`)没覆盖到的情形,和转换无关,没查。
 
 ⚠️ **写比对脚本时一边是 NaN 的不能跳过**。之前的脚本把导出里是 null(NaN / 无穷)的骨骼直接跳过,约束 mix 写成 NaN 这件事在
-rotate 那一轮的比对里就这么漏过去了。
+rotate 那一轮的比对里就这么漏过去了。比对脚本现在在仓库里:`node tools/spine-oracle/compare.mjs <参照目录> <被比目录> [--by-index] [--top N]`
+(两份 `tools/spine-oracle` 的导出逐骨骼比;一边是 NaN 算失败)。
 
 ### 11.3 JSON:单轴时间轴的键是全小写的
 

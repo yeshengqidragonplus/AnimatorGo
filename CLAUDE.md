@@ -401,7 +401,7 @@ render/   薄适配层。PixiJS / Godot / Unity / Cocos 各一个
 - ⚠️ **4.x JSON 里单轴时间轴的键是全小写的**(`translatex` / `scaley` …;骨骼定义里的 `scaleX` 才是驼峰)—— 写成驼峰运行时直接报
   `Invalid timeline type`、整个文件加载不了。JSON 的写法除了拿真实导出比,还可以让运行时读一遍:`tools/spine-oracle` 的清单里可以放 `.json`
 - ⚠️ **拿运行时的导出做比对,一边是 NaN / 无穷(导出里是 null)要算失败,不能跳过** —— 跳过的话「约束 mix 写成 NaN」这种整根骨骼坏掉的
-  反而一声不响地通过(rotate 那一轮就这么漏了)
+  反而一声不响地通过(rotate 那一轮就这么漏了)。比对用 `tools/spine-oracle/compare.mjs`(两份导出逐骨骼比),别重写
 - ⚠️ **图集(`.atlas`)也分版本**:4.0 换了文本的写法(`bounds:` / `offsets:`,缺省值不写),3.8 的运行时只认旧的(每一行都要有、顺序固定),
   4.x 两种都读。降级时改成旧写法(`skel/atlasFormat.ts`,只按文本换写法),升级原样拷。验的时候用 `tools/spine-oracle --atlas` 让运行时读;
   ⚠️ 两个版本的运行时对旋转区域的 `width / height / rotate` 记法不同(3.8 是摆正后的、4.1 是图集里占的),跨版本比 uv 和 `degrees`。
