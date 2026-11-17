@@ -5,6 +5,7 @@ import { curveValuesOf, toAbsoluteBezier, toNormalizedBezier } from '../../spine
 import { sequenceFrameAt, sequenceRegionName } from '../../spine-eval/sequence.ts'
 import { rotationTurns38 } from '../../spine-eval/pose.ts'
 import { describeTimeline, DUPLICATE_TIMELINE_MESSAGE, lastPerProperty } from '../../spine-format/duplicateTimelines.ts'
+import { fitSharedCurves, isFolded, mix, subCubic, type Track } from './sharedCurve.ts'
 
 /**
  * `.skel` 的版本转换。
@@ -19,7 +20,8 @@ import { describeTimeline, DUPLICATE_TIMELINE_MESSAGE, lastPerProperty } from '.
  * | 贝塞尔曲线 | 一条**归一化** → 每分量一条**绝对** | 反之,N 条取一条,可能有损 |
  * | bezierCount | 需要算出来 | 丢弃 |
  * | **rotate 时间轴** | **差到 180° 以上的键展开成连续的角度** | **3.8 表达不了的段中间插键** |
- * | 单轴时间轴 | —— | **3.8 没有,需合成或丢弃** |
+ * | 位移 / 缩放 / 斜切的曲线 | 同上「贝塞尔曲线」 | **两个分量各自的曲线拟合成共用的一条,贴不上的地方插键**(sharedCurve.ts) |
+ * | 单轴时间轴 | —— | **3.8 没有:X、Y 两条合成一条双轴的**(各转成一条的话后一条把前一条盖掉) |
  * | sequence | 无 → null | **有则丢失** |
  *
  * ⚠️ 贝塞尔那一行不是「复制」那么简单 —— **两版的控制点坐标系不同**,
@@ -98,6 +100,8 @@ function expandCurves(
   kind: string,
   frames: readonly Record<string, unknown>[],
   components: number,
+  /** 帧上取值的字段名是哪个版本的。约束的 mix 时间轴先把帧改成 4.x 的形状再换算,传 false */
+  is38Names = true,
 ): Record<string, unknown>[] {
   return frames.map((frame, i) => {
     if (frame['curve'] !== 'bezier') return frame
@@ -105,8 +109,8 @@ function expandCurves(
     const next = frames[i + 1]
 
     // 取值空间一致(deform)或没有数值可插值时不换算,原样复制
-    const from = next === undefined ? null : curveValuesOf(kind, frame, true)
-    const to = next === undefined ? null : curveValuesOf(kind, next, true)
+    const from = next === undefined ? null : curveValuesOf(kind, frame, is38Names)
+    const to = next === undefined ? null : curveValuesOf(kind, next, is38Names)
     if (from === null || to === null) {
       return { ...frame, beziers: Array.from({ length: components }, () => [...single]) }
     }
@@ -133,7 +137,9 @@ function expandCurves(
  *
  * ⚠️ **首尾取值相同、中间有起伏的段 3.8 表达不了**:3.8 的曲线是「百分比 × 首尾差值」,差值为 0 怎么画都不动;
  * 4.x 的控制点是绝对取值,两个一样的键之间可以鼓出去再回来(真实骨架里不少:magician 的 hand_L4 在 0° → 0° 之间摆到 44°)。
- * rotate 的这种段进来之前已经插键拆开了(`splitRotations`),别的时间轴还没做 —— 那一段变成不动,报 `flattened`。
+ * rotate 的这种段进来之前已经插键拆开了(`splitRotations`);位移 / 缩放 / 斜切根本不走这里,走 `downgradeAxes`
+ * (把两个分量各自的曲线拟合成共用曲线的关键帧,形状不同、中间有起伏都在容差里贴上)。
+ * 剩下走这里的是 slot 颜色、约束的 mix、deform:它们的这种段还是变成不动,报 `flattened`;分量形状不同的只留一条,报 `report`。
  *
  * `report` / `flattened` 每条时间轴只调一次 —— 逐帧报会刷屏,而用户关心的是
  * 「哪条时间轴受影响」,不是「第几帧」。
@@ -205,6 +211,46 @@ function isBump(from: number, to: number, bezier: readonly number[]): boolean {
   return Math.abs(to - from) <= 1e-9 && Math.max(Math.abs(bezier[1]! - from), Math.abs(bezier[3]! - from)) > CURVE_FLAT_EPS
 }
 
+// ─── 约束的 mix 时间轴 ───────────────────────────────────────────────────────
+//
+// transform / path 约束的位移、缩放 mix:3.8 两个轴共用一个,4.x 每个轴一个。约束**定义**读进来时已经归一化成 4.x 的形状;
+// **时间轴的帧**没有 —— 帧上取值的字段名跟着版本走。转换时要改成目标版本的字段:不改的话写出器按目标版本的字段名
+// 取不到值,写进文件的是 NaN(实测,两个方向都是;4.x 的 409 条 transform 时间轴降级后 mix 全坏)。
+
+/** 两个版本的字段名;`from38[c]` = 4.x 的第 c 个分量对应 3.8 的第几个 */
+const MIX_TIMELINES: Record<string, { v38: readonly string[]; v4: readonly string[]; from38: readonly number[] }> = {
+  transform: { v38: ['mixRotate', 'mixTranslate', 'mixScale', 'mixShear'], v4: ['mixRotate', 'mixX', 'mixY', 'mixScaleX', 'mixScaleY', 'mixShearY'], from38: [0, 1, 1, 2, 2, 3] },
+  path2: { v38: ['mixRotate', 'mixTranslate'], v4: ['mixRotate', 'mixX', 'mixY'], from38: [0, 1, 1] },
+}
+
+/** 升级:3.8 的一个 mix 抄给 4.x 的两个轴 */
+function upgradeMixFrames(kind: string, frames: readonly Record<string, unknown>[]): Record<string, unknown>[] {
+  const { v38, v4, from38 } = MIX_TIMELINES[kind]!
+  return frames.map((frame) => {
+    const out: Record<string, unknown> = { ...frame }
+    for (const name of v38) delete out[name]
+    v4.forEach((name, c) => { out[name] = frame[v38[from38[c]!]!] })
+    return out
+  })
+}
+
+/** 降级:4.x 两个轴的 mix 并成 3.8 的一个(取 X 轴的)。`split` = 有的帧两个轴不一样,3.8 表达不了 */
+function downgradeMixFrames(kind: string, frames: readonly Record<string, unknown>[]): { frames: Record<string, unknown>[]; split: boolean } {
+  const { v38, v4, from38 } = MIX_TIMELINES[kind]!
+  let split = false
+  const out = frames.map((frame) => {
+    const converted: Record<string, unknown> = { ...frame }
+    for (const name of v4) delete converted[name]
+    v38.forEach((name, k) => {
+      const sources = v4.filter((_, c) => from38[c] === k)
+      converted[name] = frame[sources[0]!]
+      if (sources.some((source) => frame[source] !== frame[sources[0]!])) split = true
+    })
+    return converted
+  })
+  return { frames: out, split }
+}
+
 // ─── 旋转 ────────────────────────────────────────────────────────────────────
 //
 // ⚠️ 两个版本的运行时对 rotate 时间轴的求值不一样(拿两边的运行时实测的,见 docs/CONSTRAINTS.md 第 5 节):
@@ -244,20 +290,6 @@ function unwrapRotate38(frames: readonly Record<string, unknown>[]): Record<stri
 const ROTATE_SPLIT_LIMIT = 175
 /** 一段贝塞尔最多拆成这么多截;还压不进去的(取值不是有限数之类)报 loss */
 const ROTATE_SPLIT_MAX = 256
-
-const mix = (p: number, q: number, s: number): number => p + (q - p) * s
-
-/** 三次贝塞尔(四个控制值)在参数 [from, to] 上那一截的四个控制值 —— 同一条曲线,只是重新参数化,不是近似 */
-function subCubic(p: readonly [number, number, number, number], from: number, to: number): [number, number, number, number] {
-  // 极形式(blossom):三层 de Casteljau 各用一个参数
-  const blossom = (u: number, v: number, w: number): number => {
-    const q0 = mix(p[0], p[1], u)
-    const q1 = mix(p[1], p[2], u)
-    const q2 = mix(p[2], p[3], u)
-    return mix(mix(q0, q1, v), mix(q1, q2, v), w)
-  }
-  return [blossom(from, from, from), blossom(from, from, to), blossom(from, to, to), blossom(to, to, to)]
-}
 
 /**
  * 降级:4.x 的 rotate 时间轴里 3.8 表达不了的段,中间插键拆开。两种:
@@ -299,6 +331,12 @@ function splitRotations(frames: readonly Record<string, unknown>[]): { frames: R
     const folds = rotationTurns38(v0, v1) !== 0
     const bump = !folds && bezier !== null && isBump(v0, v1, bezier)
     if ((!folds && !bump) || !(t1 > t0)) {
+      out.push(frame)
+      return
+    }
+    // 在时间上折返的贝塞尔(时间控制点出了这一段、出到时间不再单调,见 sharedCurve.ts 的 isFolded)拆不了
+    if (bezier !== null && isFolded(t0, t1, bezier[0]!, bezier[2]!)) {
+      failed++
       out.push(frame)
       return
     }
@@ -371,6 +409,13 @@ function upgradeTimeline(t: Timeline, issues: IssueCollector): Timeline {
     return { ...t, bezierCount: -1 }
   }
 
+  // 约束的 mix:先把帧改成 4.x 的形状(一个 mix 抄给两个轴),再按 4.x 的字段换算每个分量的曲线
+  if (t.kind in MIX_TIMELINES) {
+    const components = MIX_TIMELINES[t.kind]!.v4.length
+    const frames = expandCurves(t.kind, upgradeMixFrames(t.kind, t.frames), components, false)
+    return { kind: t.kind, owner: t.owner, frames, bezierCount: countBeziers(frames, components) }
+  }
+
   // deform 的帧套了一层(skin/attachment 包装)
   if (t.kind === 'deform') {
     const wrapper = t.frames[0] as Record<string, unknown>
@@ -397,35 +442,148 @@ function upgradeTimeline(t: Timeline, issues: IssueCollector): Timeline {
   return { kind: t.kind, owner: t.owner, frames, bezierCount: countBeziers(frames, components) }
 }
 
+// ─── 位移 / 缩放 / 斜切 ──────────────────────────────────────────────────────
+//
+// 这三族时间轴有 x、y 两个分量。4.x 每个分量一条曲线,还可以拆成两条单轴时间轴(translateX / translateY …);
+// 3.8 只有双轴的、两个分量共用一条曲线。降级时把两个分量各自的轨迹拟合成共用曲线的关键帧(sharedCurve.ts),贴不上的地方插键。
+
+type AxisFamily = 'translate' | 'scale' | 'shear'
+
+/** 每族的中性值(时间轴的值是相对 setup 的偏移;缩放是倍数)、拟合的容差和它的单位 */
+const AXIS_FAMILIES: Record<AxisFamily, { neutral: number; tolerance: number; unit: string }> = {
+  translate: { neutral: 0, tolerance: 0.25, unit: ' 像素' },
+  scale: { neutral: 1, tolerance: 0.001, unit: '(缩放倍数)' },
+  shear: { neutral: 0, tolerance: 0.05, unit: '°' },
+}
+
+/** 4.x 的单轴时间轴属于哪一族、哪个分量 */
+const SINGLE_AXIS: Record<string, { family: AxisFamily; axis: 0 | 1 }> = {
+  translateX: { family: 'translate', axis: 0 },
+  translateY: { family: 'translate', axis: 1 },
+  scaleX: { family: 'scale', axis: 0 },
+  scaleY: { family: 'scale', axis: 1 },
+  shearX: { family: 'shear', axis: 0 },
+  shearY: { family: 'shear', axis: 1 },
+}
+
+const NO_KEYS: Track = { times: [], values: [], curves: [] }
+
+/** 时间轴的一个分量(4.x 的帧:`field` 是取值的字段名,`component` 是它的贝塞尔在 beziers 里的下标) */
+function trackOf(frames: readonly Record<string, unknown>[], field: string, component: number): Track {
+  return {
+    times: frames.map((f) => Number(f['time'])),
+    values: frames.map((f) => Number(f[field])),
+    curves: frames.slice(0, -1).map((f) => {
+      if (f['curve'] === 'stepped') return 'stepped'
+      const beziers = f['curve'] === 'bezier' ? (f['beziers'] as number[][] | undefined) : undefined
+      return beziers?.[Math.min(component, beziers.length - 1)] ?? 'linear'
+    }),
+  }
+}
+
+/**
+ * 降级:一根骨骼的位移 / 缩放 / 斜切 → 3.8 的一条双轴时间轴。来源是一条双轴的(`both`),或者一两条单轴的(`x` / `y`,
+ * 缺的那个分量停在中性值上)。
+ */
+function downgradeAxes(
+  family: AxisFamily,
+  owner: number,
+  source: { readonly both?: Timeline; readonly x?: Timeline; readonly y?: Timeline },
+  issues: IssueCollector,
+): Timeline {
+  const { neutral, tolerance, unit } = AXIS_FAMILIES[family]
+  const where = `${family}[${owner}]`
+  const tracks =
+    source.both !== undefined
+      ? [trackOf(source.both.frames, 'x', 0), trackOf(source.both.frames, 'y', 1)]
+      : [source.x === undefined ? NO_KEYS : trackOf(source.x.frames, 'value', 0), source.y === undefined ? NO_KEYS : trackOf(source.y.frames, 'value', 0)]
+
+  if (source.both === undefined) {
+    if (source.x !== undefined && source.y !== undefined) {
+      issues.add('info', where, '3.8 没有单轴时间轴:X、Y 两条合成了一条双轴的,键的时刻取两条的并集(各转成一条的话,3.8 里后一条会把前一条整个盖掉)')
+    } else {
+      issues.add('info', `${(source.x ?? source.y)!.kind}[${owner}]`, `3.8 没有单轴时间轴,已转成双轴并把另一轴填为中性值 ${neutral}(播放等价)`)
+    }
+  }
+
+  const fit = fitSharedCurves(tracks, neutral, [tolerance, tolerance])
+  // ⚠️ 提示语里不带每条时间轴各自的数字(插了几个键、差多少):命令行按「同一句话」把受影响的时间轴归成一组,带了数字就一条一组、刷屏
+  if (fit.inserted > 0) {
+    // 只有一个分量在动的(单轴、或者另一个分量是平的)插键之后是精确的;两个分量形状不同的是在容差里拟合
+    const exact = fit.worst <= 1e-6
+    issues.add(
+      exact ? 'info' : 'approximated',
+      where,
+      'x、y 两个分量的曲线 3.8 共用一条表达不了(形状不同,或者首尾取值相同、中间有起伏):已插键分段拟合,'
+        + (exact ? '播放等价' : `每个分量和原来的曲线差在 ${tolerance}${unit}以内`),
+    )
+  }
+  if (fit.failed > 0) {
+    issues.loss(where, `有 ${fit.failed} 段 x、y 两个分量的曲线差得太远,插键到头还是贴不上 —— 最多差 ${(fit.worst * tolerance).toPrecision(2)}${unit}`)
+  }
+  if (fit.folded > 0) {
+    issues.loss(where, '有贝塞尔段在时间上折返(时间控制点出了这一段),没法插键拟合 —— 这几段 x、y 两个分量的曲线不一样,3.8 里只有取值变化大的那个分量是对的')
+  }
+
+  const frames = fit.keys.map((key) => ({
+    time: key.time,
+    x: key.values[0]!,
+    y: key.values[1]!,
+    ...(key.curve === undefined ? {} : key.curve === 'bezier' ? { curve: 'bezier', beziers: [[...key.bezier!]] } : { curve: key.curve }),
+  }))
+  return { kind: family, owner, frames, bezierCount: -1 }
+}
+
+/**
+ * 降级一条动画的全部时间轴。位移 / 缩放 / 斜切按「骨骼 + 族」处理(X、Y 两条单轴的要合成一条),别的一条一条转。
+ */
+function downgradeTimelines(timelines: readonly Timeline[], issues: IssueCollector): Timeline[] {
+  const familyOf = (t: Timeline): AxisFamily | undefined => SINGLE_AXIS[t.kind]?.family ?? (t.kind in AXIS_FAMILIES ? (t.kind as AxisFamily) : undefined)
+  // 同一根骨骼同一族的时间轴(下标)
+  const groups = new Map<string, number[]>()
+  timelines.forEach((t, i) => {
+    const family = familyOf(t)
+    if (family === undefined) return
+    const key = `${t.owner}:${family}`
+    groups.set(key, [...(groups.get(key) ?? []), i])
+  })
+
+  const out: Timeline[] = []
+  const merged = new Set<number>()
+  timelines.forEach((t, i) => {
+    if (merged.has(i)) return
+    const family = familyOf(t)
+    if (family === undefined) {
+      const converted = downgradeTimeline(t, issues)
+      if (converted !== null) out.push(converted)
+      return
+    }
+    const single = SINGLE_AXIS[t.kind]
+    if (single === undefined) {
+      out.push(downgradeAxes(family, t.owner, { both: t }, issues))
+      return
+    }
+    const members = groups.get(`${t.owner}:${family}`)!
+    const partner = members.find((m) => m !== i && SINGLE_AXIS[timelines[m]!.kind]?.axis === 1 - single.axis)
+    if (members.length === 2 && partner !== undefined) {
+      // 正好一条 X、一条 Y:合成一条,放在先出现的那条的位置上
+      merged.add(partner)
+      out.push(downgradeAxes(family, t.owner, single.axis === 0 ? { x: t, y: timelines[partner]! } : { x: timelines[partner]!, y: t }, issues))
+      return
+    }
+    if (members.length > 1) {
+      // 同一族里还有别的(重复的单轴,或者单轴和双轴混着):4.x 里各管各的分量,3.8 里每条都是双轴的,后面的把前面的整个盖掉
+      issues.loss(`${t.kind}[${t.owner}]`, `这根骨骼的${family}有 ${members.length} 条时间轴(单轴和双轴混着,或者同一个轴有重复的),合不成一条 —— 3.8 里后面的会把前面的整个盖掉`)
+    }
+    out.push(downgradeAxes(family, t.owner, single.axis === 0 ? { x: t } : { y: t }, issues))
+  })
+  return out
+}
+
 function downgradeTimeline(t: Timeline, issues: IssueCollector): Timeline | null {
   const where = `${t.kind}[${t.owner}]`
   const collapsed = onceReporter(issues, where, CURVE_COLLAPSE_MESSAGE)
   const flattened = onceReporter(issues, where, CURVE_FLAT_MESSAGE)
-
-  // 4.x 的单轴时间轴在 3.8 没有容器 —— 补上中性的另一轴即可无损表达
-  const SINGLE_AXIS: Record<string, { kind: string; axis: 'x' | 'y'; neutral: number }> = {
-    translateX: { kind: 'translate', axis: 'x', neutral: 0 },
-    translateY: { kind: 'translate', axis: 'y', neutral: 0 },
-    scaleX: { kind: 'scale', axis: 'x', neutral: 1 },
-    scaleY: { kind: 'scale', axis: 'y', neutral: 1 },
-    shearX: { kind: 'shear', axis: 'x', neutral: 0 },
-    shearY: { kind: 'shear', axis: 'y', neutral: 0 },
-  }
-
-  const single = SINGLE_AXIS[t.kind]
-  if (single !== undefined) {
-    issues.add(
-      'approximated',
-      where,
-      `3.8 没有单轴时间轴,已转成双轴并把另一轴填为中性值 ${single.neutral}`,
-    )
-    const other = single.axis === 'x' ? 'y' : 'x'
-    const frames = collapseCurves(t.kind, t.frames, collapsed, flattened).map((f) => {
-      const { value, ...rest } = f
-      return { ...rest, [single.axis]: value, [other]: single.neutral }
-    })
-    return { kind: single.kind, owner: t.owner, frames, bezierCount: -1 }
-  }
 
   // slot 颜色:分通道字节 → 打包 int
   if (t.kind.startsWith('slotColor')) {
@@ -453,6 +611,13 @@ function downgradeTimeline(t: Timeline, issues: IssueCollector): Timeline | null
     return { ...t, bezierCount: -1 }
   }
 
+  // 约束的 mix:先合并曲线(按 4.x 的字段取值),再把帧改成 3.8 的形状
+  if (t.kind in MIX_TIMELINES) {
+    const mixes = downgradeMixFrames(t.kind, collapseCurves(t.kind, t.frames, collapsed, flattened))
+    if (mixes.split) issues.loss(where, 'X、Y 两个轴的 mix 不一样(4.x 每个轴一个),3.8 两个轴共用一个 —— 取了 X 轴的,另一个轴在 3.8 里不对')
+    return { kind: t.kind, owner: t.owner, frames: mixes.frames, bezierCount: -1 }
+  }
+
   if (t.kind === 'sequence') {
     const wrapper = t.frames[0] as Record<string, unknown>
     issues.loss(`sequence[${t.owner}].${String(wrapper['attachment'])}`, '3.8 没有序列帧时间轴,已丢弃 —— 该部件停在 setup 那一帧')
@@ -477,7 +642,7 @@ function downgradeTimeline(t: Timeline, issues: IssueCollector): Timeline | null
       issues.add('info', where, `首尾取值相同、中间有起伏的贝塞尔段:3.8 的曲线是「百分比 × 首尾差值」,差值为 0 就不动了,已在中间插了 ${split.bumps} 个键拆开(播放等价)`)
     }
     if (split.failed > 0) {
-      issues.loss(where, `有 ${split.failed} 段 3.8 表达不了、插键也拆不开(两帧挨得太近,或取值不是有限数),照抄了 —— 3.8 里这几段转的方向 / 圈数和 4.x 不一样,或者不动`)
+      issues.loss(where, `有 ${split.failed} 段 3.8 表达不了、插键也拆不开(两帧挨得太近、贝塞尔在时间上折返,或取值不是有限数),照抄了 —— 3.8 里这几段转的方向 / 圈数和 4.x 不一样,或者不动`)
     }
   }
   const frames = collapseCurves(t.kind, source, collapsed, flattened)
@@ -490,9 +655,7 @@ function convertAnimation(
   issues: IssueCollector,
 ): AnimationData {
   return issues.scoped(anim.name, () => {
-    const timelines = anim.timelines
-      .map((t) => (toMajor === '4.x' ? upgradeTimeline(t, issues) : downgradeTimeline(t, issues)))
-      .filter((t): t is Timeline => t !== null)
+    const timelines = toMajor === '4.x' ? anim.timelines.map((t) => upgradeTimeline(t, issues)) : downgradeTimelines(anim.timelines, issues)
     // 时间轴重新生成过(降级会丢 sequence),原文件头里的总数不再对应 —— 丢掉,写 4.x 时现算
     const { timelineCount: _stale, ...rest } = anim
     return { ...rest, timelines }
@@ -529,6 +692,17 @@ export function convertSkeleton(
     )
     for (const a of withSequence) {
       issues.loss(`skin.${a.key}`, 'sequence 是 4.1 新增特性,3.8 没有对应物 —— 改成只用 setup 那一帧的图')
+    }
+
+    // 约束定义里位移 / 缩放的 mix:4.x 每个轴一个,3.8 两个轴共用一个(写出时取 X 轴的)。两个轴不一样的 3.8 放不下,
+    // 受约束的骨骼位置 / 缩放就不对(实测:Middle_aged_female 的 KB,位移 mix −3 / 0,3.8 里差 467 像素)
+    for (const c of part.transform) {
+      if (c.mixX !== c.mixY || c.mixScaleX !== c.mixScaleY) {
+        issues.loss(`transform.${c.name}`, `X、Y 两个轴的 mix 不一样(位移 ${c.mixX} / ${c.mixY},缩放 ${c.mixScaleX} / ${c.mixScaleY}),3.8 两个轴共用一个 —— 取了 X 轴的,受约束的骨骼在 3.8 里位置 / 缩放不对`)
+      }
+    }
+    for (const c of part.path) {
+      if (c.mixX !== c.mixY) issues.loss(`path.${c.name}`, `X、Y 两个轴的位移 mix 不一样(${c.mixX} / ${c.mixY}),3.8 两个轴共用一个 —— 取了 X 轴的,受约束的骨骼在 3.8 里位置不对`)
     }
   }
 

@@ -181,11 +181,12 @@ describe.skipIf(!bothExist)('.skel 版本转换', () => {
       expect(curveLosses).toEqual([])
     })
 
-    it('⭐ 各分量曲线形状真的不同时必须报 loss,不能静默丢弃', () => {
-      // 找一帧:两个分量的取值都在变(只有一个在变的话,另一个归一化后是全 0,
-      // 本来就不该算「形状不同」),然后把 y 分量的曲线掰弯
+    it('⭐ 各分量曲线形状真的不同时:插键分段拟合并报 approximated —— 不静默,也不是只留一个分量的曲线', () => {
+      // 找一帧:两个分量的取值都在变(只有一个在变的话,共用它的曲线就是精确的),然后把 y 分量的曲线掰弯
       const part = structuredClone(load('4.1')) as SkeletonPart
       let touched = ''
+      let animation = ''
+      let before = 0
       outer: for (const anim of part.animations) {
         for (const t of anim.timelines) {
           if (t.kind !== 'translate') continue
@@ -198,17 +199,26 @@ describe.skipIf(!bothExist)('.skel 版本转换', () => {
             // 把 y 分量的控制点挪一大截,归一化之后形状必然与 x 不同
             beziers[1] = [beziers[1]![0]!, beziers[1]![1]! + 1234, beziers[1]![2]!, beziers[1]![3]! - 987]
             touched = `${t.kind}[${t.owner}]`
+            animation = anim.name
+            before = t.frames.length
             break outer
           }
         }
       }
       expect(touched, '素材里没有可用来构造的双分量贝塞尔帧').not.toBe('')
 
-      const { issues } = convertSkeleton(part, '3.8')
-      const losses = issues.filter((i) => i.level === 'loss' && i.message.includes('贝塞尔'))
-      expect(losses.length).toBeGreaterThan(0)
+      const { part: down, issues } = convertSkeleton(part, '3.8')
       // 报告要精确到具体时间轴,不是笼统一句
-      expect(losses[0]!.path).toMatch(/\w+\.\w+\[\d+\]/)
+      const mine = issues.filter((i) => i.path === `${animation}.${touched}`)
+      expect(mine.map((i) => i.level)).toEqual(['approximated'])
+      expect(mine[0]!.message).toContain('分段拟合')
+      // 那条时间轴多了键;照 3.8 的规则求值,这条动画里每根骨骼的位置和原来的差在容差里(以前是只留 x 的曲线,y 能差出几百像素)
+      const owner = Number(/\[(\d+)\]/.exec(touched)![1])
+      const after = down.animations.find((a) => a.name === animation)!.timelines.find((t) => t.kind === 'translate' && t.owner === owner)!
+      expect(after.frames.length).toBeGreaterThan(before)
+      const worst = worstLocal(part, roundTrip(down), [animation])
+      expect(worst.translate).toBeLessThan(0.26)
+      expect(worst.scale).toBeLessThan(0.0011)
     })
 
     it('同一条时间轴只报一次,不逐帧刷屏', () => {
@@ -422,17 +432,6 @@ describe('rotate 时间轴:4.x → 3.8 表达不了的段插键', () => {
     expect(rotateOf(convertSkeleton(wave, '3.8').part).frames.length).toBe(4)
   })
 
-  it('别的时间轴的这种段还没拆:那一段在 3.8 里不动,报 loss,不静默', () => {
-    const raw = synth('4.1.24', { translate: [{ time: 0, x: 0, y: 0, curve: [0.3, 0, 0.7, 50, 0.3, 0, 0.7, 0] }, { time: 1, x: 0, y: 0 }] })
-    const { issues } = convertSkeleton(raw, '3.8')
-    const mine = issues.filter((i) => i.path === 'spin.translate[1]')
-    expect(mine.map((i) => i.level)).toEqual(['loss'])
-    expect(mine[0]!.message).toContain('首尾取值相同')
-    // 真的是平的(控制点都在首尾的取值上)不报
-    const flat = synth('4.1.24', { translate: [{ time: 0, x: 0, y: 0, curve: [0.3, 0, 0.7, 0, 0.3, 0, 0.7, 0] }, { time: 1, x: 0, y: 0 }] })
-    expect(convertSkeleton(flat, '3.8').issues.filter((i) => i.level === 'loss')).toEqual([])
-  })
-
   it('阶梯段是跳变,不动;它前面的段照样拆', () => {
     const raw = synth('4.1.24', { rotate: [{ time: 0, value: 0 }, { time: 1, value: 400, curve: 'stepped' }, { time: 2, value: 100 }] })
     const { part } = convertSkeleton(raw, '3.8')
@@ -467,6 +466,295 @@ describe('rotate 时间轴:4.x → 3.8 表达不了的段插键', () => {
     expect(back.header.major).toBe('3.8')
     expect(back.header.hash).toBe('')
     expect(back.endOffset).toBe(back.totalBytes)
+  })
+})
+
+// ─── 位移 / 缩放 / 斜切:两个分量共用一条曲线 ────────────────────────────────
+//
+// 4.x 每个分量一条曲线,还能拆成 X、Y 两条单轴时间轴;3.8 只有双轴的、两个分量共用一条归一化曲线。
+// 降级时把两个分量各自的轨迹拟合成共用曲线的关键帧(sharedCurve.ts),贴不上的地方插键。
+// 容差:位移 0.25 像素、缩放 0.001、斜切 0.05°(每个分量)。验的是「各按各的版本求值,整段动画上差在容差里」。
+
+/**
+ * 两副骨架每根骨骼的局部位移(像素,x、y 里大的)/ 缩放(相对 setup 的倍数)/ 斜切(度)最多差多少 —— 各按各的版本求值。
+ * 采样:两边所有骨骼时间轴的关键帧时刻,相邻两个时刻之间再均分 6 个点。`skip` 里的时刻不比。
+ */
+function worstLocal(
+  a: SkeletonPart,
+  b: SkeletonPart,
+  only?: readonly string[],
+  skip: (time: number) => boolean = () => false,
+): { translate: number; scale: number; shear: number } {
+  const worst = { translate: 0, scale: 0, shear: 0 }
+  for (const animation of a.animations) {
+    if (only !== undefined && !only.includes(animation.name)) continue
+    const twin = b.animations.find((x) => x.name === animation.name)!
+    const keys = new Set<number>()
+    for (const side of [animation, twin]) {
+      for (const t of side.timelines) if (/^(rotate|translate|scale|shear)/.test(t.kind)) for (const f of t.frames) keys.add(Number(f['time']))
+    }
+    const sorted = [...keys].sort((p, q) => p - q)
+    const times: number[] = []
+    sorted.forEach((t, i) => {
+      times.push(t)
+      const next = sorted[i + 1]
+      if (next !== undefined) for (let k = 1; k < 7; k++) times.push(t + ((next - t) * k) / 7)
+    })
+    for (const t of times) {
+      if (skip(t)) continue
+      const p = localsAt(a, animation, t)
+      const q = localsAt(b, twin, t)
+      p.forEach((l, i) => {
+        const setup = a.bones[i]!
+        worst.translate = Math.max(worst.translate, Math.abs(l.x - q[i]!.x), Math.abs(l.y - q[i]!.y))
+        worst.scale = Math.max(worst.scale, Math.abs(l.scaleX - q[i]!.scaleX) / Math.abs(setup.scaleX || 1), Math.abs(l.scaleY - q[i]!.scaleY) / Math.abs(setup.scaleY || 1))
+        worst.shear = Math.max(worst.shear, Math.abs(l.shearX - q[i]!.shearX), Math.abs(l.shearY - q[i]!.shearY))
+      })
+    }
+  }
+  return worst
+}
+
+const axesOf = (part: SkeletonPart, kind: string) => part.animations[0]!.timelines.filter((t) => t.kind === kind && t.owner === 1)
+const keysOf = (part: SkeletonPart, kind: string) => axesOf(part, kind)[0]!.frames.map((f) => [Number(f['time']), Number(f['x']), Number(f['y']), f['curve']])
+
+describe('位移 / 缩放 / 斜切:4.x → 3.8 拟合成两个分量共用的曲线', () => {
+  it('两个分量的曲线形状相同(绝大多数时间轴):一个键都不加,共用的就是那条曲线', () => {
+    // x: 0 → 100,y: 0 → 40,归一化之后都是 (0.25, 0, 0.75, 1)
+    const raw = synth('4.1.24', { translate: [{ time: 0, x: 0, y: 0, curve: [0.25, 0, 0.75, 100, 0.25, 0, 0.75, 40] }, { time: 1, x: 100, y: 40 }] })
+    const { part, issues } = convertSkeleton(raw, '3.8')
+    const frames = axesOf(part, 'translate')[0]!.frames
+    expect(frames.length).toBe(2)
+    ;[0.25, 0, 0.75, 1].forEach((v, at) => expect((frames[0]!['beziers'] as number[][])[0]![at]).toBeCloseTo(v, 6))
+    expect(levelsAt(issues, 'spin.translate[1]')).toEqual([])
+    expect(worstLocal(raw, roundTrip(part)).translate).toBeLessThan(1e-3)
+  })
+
+  it('⭐ 形状不同(x 先慢后快、y 先快后慢):插键分段拟合,每个分量离原来的曲线不超过容差,报 approximated', () => {
+    const translate = synth('4.1.24', { translate: [{ time: 0, x: 0, y: 0, curve: [0.8, 0, 0.9, 100, 0.1, 0, 0.2, 80] }, { time: 1, x: 100, y: 80 }] })
+    const scale = synth('4.1.24', { scale: [{ time: 0, x: 1, y: 1, curve: [0.2, 1, 0.3, 2, 0.7, 1, 0.8, 0.5] }, { time: 1, x: 2, y: 0.5 }] })
+    for (const [raw, kind] of [[translate, 'translate'], [scale, 'scale']] as const) {
+      const { part, issues } = convertSkeleton(raw, '3.8')
+      expect(axesOf(part, kind)[0]!.frames.length).toBeGreaterThan(4)
+      const mine = issues.filter((i) => i.path === `spin.${kind}[1]`)
+      expect(mine.map((i) => i.level)).toEqual(['approximated'])
+      expect(mine[0]!.message).toContain('分段拟合')
+      const worst = worstLocal(raw, roundTrip(part))
+      expect(worst.translate).toBeLessThan(0.26)
+      expect(worst.scale).toBeLessThan(0.0011)
+    }
+  })
+
+  it('⭐ 一个分量首尾取值相同、中间有起伏(3.8 里「终点 − 起点」是 0,它就不动了):也拟合出来', () => {
+    // 只有 x 在动(0 → 0,中间鼓到 45):从中间劈开就精确了,报 info
+    const alone = synth('4.1.24', { translate: [{ time: 0, x: 0, y: 0, curve: [0.3, 0, 0.7, 120, 0.3, 0, 0.7, 0] }, { time: 1, x: 0, y: 0 }] })
+    const exact = convertSkeleton(alone, '3.8')
+    expect(axesOf(exact.part, 'translate')[0]!.frames.length).toBe(3)
+    expect(levelsAt(exact.issues, 'spin.translate[1]')).toEqual(['info'])
+    expect(worstLocal(alone, roundTrip(exact.part)).translate).toBeLessThan(1e-3)
+    // 4.x 里确实在动
+    expect(Math.abs(localsAt(alone, alone.animations[0]!, 0.5)[1]!.x - alone.bones[1]!.x)).toBeGreaterThan(40)
+
+    // x 在走(0 → 100)、y 鼓出去再回来(0 → 0):两个分量形状不同,在容差里拟合
+    const both = synth('4.1.24', { translate: [{ time: 0, x: 0, y: 0, curve: [0.3, 0, 0.7, 100, 0.3, 60, 0.7, 60] }, { time: 1, x: 100, y: 0 }] })
+    const fitted = convertSkeleton(both, '3.8')
+    expect(levelsAt(fitted.issues, 'spin.translate[1]')).toEqual(['approximated'])
+    expect(worstLocal(both, roundTrip(fitted.part)).translate).toBeLessThan(0.26)
+  })
+
+  it('⭐ X、Y 两条单轴时间轴合成一条(各转成一条双轴的话,3.8 里后一条把前一条整个盖掉 —— 运行时实测位移差 100 像素)', () => {
+    const raw = synth('4.1.24', {
+      translateX: [{ time: 0, value: 0 }, { time: 1, value: 100 }],
+      translateY: [{ time: 0, value: 0 }, { time: 0.5, value: 50 }, { time: 1, value: 0 }],
+      scaleY: [{ time: 0, value: 1 }, { time: 0.4, value: 0.5 }, { time: 1, value: 1.5 }],
+      scaleX: [{ time: 0, value: 1 }, { time: 1, value: 2 }],
+    })
+    const { part, issues } = convertSkeleton(raw, '3.8')
+    // 每族只剩一条;键的时刻是两条的并集,每个分量在别人的键上取自己那一刻的值
+    expect(axesOf(part, 'translate').length).toBe(1)
+    expect(axesOf(part, 'scale').length).toBe(1)
+    const translate = keysOf(part, 'translate')
+    expect(translate.map((k) => [k[0], k[3]])).toEqual([[0, 'linear'], [0.5, 'linear'], [1, undefined]])
+    ;[[0, 0], [50, 50], [100, 0]].forEach(([x, y], i) => {
+      expect(translate[i]![1]).toBeCloseTo(x!, 9)
+      expect(translate[i]![2]).toBeCloseTo(y!, 9)
+    })
+    const scale = keysOf(part, 'scale')
+    expect(scale.map((k) => k[0])).toEqual([0, 0.4, 1])
+    expect(scale[1]![1]).toBeCloseTo(1.4, 9)
+    expect(scale[1]![2]).toBe(0.5)
+    expect(levelsAt(issues, 'spin.translate[1]')).toEqual(['info'])
+    expect(levelsAt(issues, 'spin.scale[1]')).toEqual(['info'])
+    const worst = worstLocal(raw, roundTrip(part))
+    expect(worst.translate).toBeLessThan(1e-3)
+    expect(worst.scale).toBeLessThan(1e-6)
+  })
+
+  it('合并的两条曲线不一样(X 是缓动、Y 是线性的折线):并集的每一段里再分段拟合', () => {
+    const raw = synth('4.1.24', {
+      translateX: [{ time: 0, value: 0, curve: [0.4, 0, 0.6, 100] }, { time: 1, value: 100 }],
+      translateY: [{ time: 0, value: 0 }, { time: 0.5, value: 50 }, { time: 1, value: 0 }],
+    })
+    const { part, issues } = convertSkeleton(raw, '3.8')
+    expect(axesOf(part, 'translate').length).toBe(1)
+    expect(levelsAt(issues, 'spin.translate[1]').sort()).toEqual(['approximated', 'info'])
+    expect(worstLocal(raw, roundTrip(part)).translate).toBeLessThan(0.26)
+  })
+
+  it('合并时一条是阶梯、另一条在动:动的拟合到跳变前 0.1 毫秒,补一个阶梯键撑到跳变', () => {
+    const raw = synth('4.1.24', {
+      translateX: [{ time: 0, value: 0, curve: 'stepped' }, { time: 0.5, value: 80, curve: 'stepped' }, { time: 1, value: 0 }],
+      translateY: [{ time: 0, value: 0 }, { time: 1, value: 60 }],
+    })
+    const { part } = convertSkeleton(raw, '3.8')
+    const keys = keysOf(part, 'translate')
+    expect(keys.map((k) => k[3])).toEqual(['linear', 'stepped', 'linear', 'stepped', undefined])
+    expect(keys.map((k) => k[1])).toEqual([0, 0, 80, 80, 0])
+    ;[0, 0.4999, 0.5, 0.9999, 1].forEach((t, i) => expect(keys[i]![0]).toBeCloseTo(t, 9))
+    // 跳变前那 0.1 毫秒里 y 是停住的(每秒 60 像素 → 0.006 像素),别的时刻逐点相同
+    const nearJump = (t: number) => (t > 0.4998 && t < 0.5) || (t > 0.9998 && t < 1)
+    expect(worstLocal(raw, roundTrip(part), undefined, nearJump).translate).toBeLessThan(1e-3)
+    expect(worstLocal(raw, roundTrip(part)).translate).toBeLessThan(0.01)
+  })
+
+  it('只有一条单轴时间轴:转成双轴,另一轴停在中性值上(位移 0、缩放 1),播放等价', () => {
+    const raw = synth('4.1.24', {
+      translateX: [{ time: 0, value: 0, curve: [0.3, 0, 0.7, 120] }, { time: 1, value: 0 }],
+      scaleY: [{ time: 0, value: 1 }, { time: 1, value: 3 }],
+    })
+    const { part, issues } = convertSkeleton(raw, '3.8')
+    expect(keysOf(part, 'scale')).toEqual([[0, 1, 1, 'linear'], [1, 1, 3, undefined]])
+    expect(axesOf(part, 'translate')[0]!.frames.every((f) => f['y'] === 0)).toBe(true)
+    expect(issues.filter((i) => i.level !== 'info')).toEqual([])
+    const worst = worstLocal(raw, roundTrip(part))
+    expect(worst.translate).toBeLessThan(1e-3)
+    expect(worst.scale).toBeLessThan(1e-6)
+  })
+
+  it('贝塞尔的时间控制点出了这一段(时间上折返,真实数据里有):不劈,照原样整段转;两个分量形状不同就报 loss', () => {
+    // x 的第一个时间控制点在 1.5,出了 [0, 1]
+    const differs = synth('4.1.24', { translate: [{ time: 0, x: 0, y: 0, curve: [1.5, 0, 0.2, 100, 0.25, 0, 0.75, 40] }, { time: 1, x: 100, y: 40 }] })
+    const lossy = convertSkeleton(differs, '3.8')
+    const frames = axesOf(lossy.part, 'translate')[0]!.frames
+    expect(frames.length).toBe(2)
+    ;[1.5, 0, 0.2, 1].forEach((v, at) => expect((frames[0]!['beziers'] as number[][])[0]![at]).toBeCloseTo(v, 6))
+    const mine = lossy.issues.filter((i) => i.path === 'spin.translate[1]')
+    expect(mine.map((i) => i.level)).toEqual(['loss'])
+    expect(mine[0]!.message).toContain('折返')
+
+    // 两个分量是同一条(折返的)曲线:3.8 里照样是这条,不算损失
+    const same = synth('4.1.24', { translate: [{ time: 0, x: 0, y: 0, curve: [1.5, 0, 0.2, 100, 1.5, 0, 0.2, 40] }, { time: 1, x: 100, y: 40 }] })
+    expect(levelsAt(convertSkeleton(same, '3.8').issues, 'spin.translate[1]')).toEqual([])
+  })
+
+  it('没做的:slot 颜色的这种段(通道首尾取值相同、中间有起伏)在 3.8 里还是不动 —— 报 loss,不静默', () => {
+    // alpha:ff → ff,中间控制点压到 0.2
+    const raw = fromJson({
+      skeleton: { hash: 'synth', spine: '4.1.24', images: './', audio: '' },
+      bones: [{ name: 'root' }],
+      slots: [{ name: 'glow', bone: 'root' }],
+      skins: [{ name: 'default', attachments: {} }],
+      animations: { spin: { slots: { glow: { rgba: [{ time: 0, color: 'ffffffff', curve: [0.3, 1, 0.7, 1, 0.3, 1, 0.7, 1, 0.3, 1, 0.7, 1, 0.3, 1, 0.7, 0.2] }, { time: 1, color: 'ffffffff' }] } } } },
+    })
+    const mine = convertSkeleton(raw, '3.8').issues.filter((i) => i.path === 'spin.slotColor1[0]')
+    expect(mine.map((i) => i.level)).toEqual(['loss'])
+    expect(mine[0]!.message).toContain('首尾取值相同')
+  })
+})
+
+// ─── 约束的 mix 时间轴 ───────────────────────────────────────────────────────
+//
+// transform / path 约束的位移、缩放 mix:3.8 两个轴共用一个,4.x 每个轴一个。时间轴的帧上取值的字段名跟着版本走,
+// 转换时要改成目标版本的。⚠️ 以前没改:写出器按目标版本的字段名取不到值,写进文件的是 NaN ——
+// 运行时里受约束的骨骼整个算成 NaN(实测:3.8 → 4.1 的 boy_sit;4.1 → 3.8 本机 31 个骨架的 409 条 transform 时间轴)。
+
+/** 一个 transform 约束(arm 跟着 root)加一条它的 mix 时间轴;定义和帧按各版本 JSON 的写法给 */
+const constrained = (version: '3.8.99' | '4.1.24', definition: Json, frames: Json[]): SkeletonPart =>
+  fromJson({
+    skeleton: { hash: 'synth', spine: version, images: './', audio: '' },
+    bones: [{ name: 'root' }, { name: 'arm', parent: 'root', length: 100 }],
+    slots: [],
+    transform: [{ name: 'follow', bones: ['arm'], target: 'root', ...definition }],
+    skins: [{ name: 'default', attachments: {} }],
+    animations: { spin: { transform: { follow: frames } } },
+  })
+const mixFrames = (part: SkeletonPart) => part.animations[0]!.timelines.find((t) => t.kind === 'transform')!.frames
+
+describe('约束的 mix 时间轴:帧上的字段改成目标版本的', () => {
+  it('⭐ 3.8 → 4.x:一个 mix 抄给两个轴,每个分量的曲线按它自己的取值换算;写成文件再读回来没有 NaN', () => {
+    const raw = constrained('3.8.99', { rotateMix: 0.5, translateMix: 0.25 }, [
+      { time: 0, rotateMix: 0, translateMix: 0.2, scaleMix: 0.4, shearMix: 0.6, curve: 0.25, c2: 0, c3: 0.75, c4: 1 },
+      { time: 1, rotateMix: 1, translateMix: 0.8, scaleMix: 0.1, shearMix: 0 },
+    ])
+    const { part } = convertSkeleton(raw, '4.x')
+    const pick = (f: Record<string, unknown>) => ['mixRotate', 'mixX', 'mixY', 'mixScaleX', 'mixScaleY', 'mixShearY'].map((k) => f[k])
+    for (const converted of [part, roundTrip(part)]) {
+      const frames = mixFrames(converted)
+      const close = (actual: unknown[], expected: number[]) => expected.forEach((v, i) => expect(actual[i]).toBeCloseTo(v, 6))
+      close(pick(frames[0]!), [0, 0.2, 0.2, 0.4, 0.4, 0.6])
+      close(pick(frames[1]!), [1, 0.8, 0.8, 0.1, 0.1, 0])
+      // 3.8 的字段不留在帧上
+      expect(frames[0]).not.toHaveProperty('mixTranslate')
+      // 六个分量各一条绝对曲线:取值从各自的起点走到各自的终点
+      const beziers = frames[0]!['beziers'] as number[][]
+      expect(beziers.length).toBe(6)
+      close(beziers[1]!, [0.25, 0.2, 0.75, 0.8]) // mixX:0.2 → 0.8
+      close(beziers[3]!, [0.25, 0.4, 0.75, 0.1]) // mixScaleX:0.4 → 0.1
+      close(beziers[5]!, [0.25, 0.6, 0.75, 0]) // mixShearY:0.6 → 0
+    }
+  })
+
+  it('⭐ 4.x → 3.8:两个轴的 mix 并成一个;两个轴一样的无损,不一样的取 X 轴的并报 loss', () => {
+    const same = constrained('4.1.24', { mixRotate: 0.5, mixX: 0.25 }, [
+      { time: 0, mixRotate: 0, mixX: 0.2, mixY: 0.2, mixScaleX: 0.4, mixScaleY: 0.4, mixShearY: 0.6 },
+      { time: 1, mixRotate: 1, mixX: 0.8, mixY: 0.8, mixScaleX: 0.1, mixScaleY: 0.1, mixShearY: 0 },
+    ])
+    const down = convertSkeleton(same, '3.8')
+    for (const converted of [down.part, roundTrip(down.part)]) {
+      const frames = mixFrames(converted)
+      ;[0, 0.2, 0.4, 0.6].forEach((v, i) => expect(frames[0]![['mixRotate', 'mixTranslate', 'mixScale', 'mixShear'][i]!]).toBeCloseTo(v, 6))
+      ;[1, 0.8, 0.1, 0].forEach((v, i) => expect(frames[1]![['mixRotate', 'mixTranslate', 'mixScale', 'mixShear'][i]!]).toBeCloseTo(v, 6))
+      expect(frames[0]).not.toHaveProperty('mixX')
+    }
+    expect(down.issues.filter((i) => i.level !== 'info')).toEqual([])
+
+    // 帧上两个轴不一样
+    const splitFrames = constrained('4.1.24', { mixRotate: 0.5, mixX: 0.25 }, [
+      { time: 0, mixRotate: 0, mixX: 0.2, mixY: 0.9, mixScaleX: 0, mixScaleY: 0, mixShearY: 0 },
+      { time: 1, mixRotate: 1, mixX: 0.8, mixY: 0.8, mixScaleX: 0, mixScaleY: 0, mixShearY: 0 },
+    ])
+    const lossy = convertSkeleton(splitFrames, '3.8')
+    expect(levelsAt(lossy.issues, 'spin.transform[0]')).toEqual(['loss'])
+    expect(mixFrames(lossy.part)[0]!['mixTranslate']).toBeCloseTo(0.2, 6)
+
+    // 约束定义里两个轴不一样(真实骨架里有:位移 mix −3 / 0,3.8 里那根骨骼差 467 像素)
+    const splitDefinition = constrained('4.1.24', { mixRotate: 0, mixX: -3, mixY: 0 }, [{ time: 0, mixRotate: 0, mixX: -3, mixY: -3 }])
+    const reported = convertSkeleton(splitDefinition, '3.8').issues.filter((i) => i.path === 'transform.follow')
+    expect(reported.map((i) => i.level)).toEqual(['loss'])
+    expect(reported[0]!.message).toContain('-3 / 0')
+  })
+})
+
+/**
+ * 真实骨架(本机才有):redwine 有 X、Y 成对的单轴时间轴,cucumber 是插键最多的之一(194 → 552 个键)。
+ * 全盘 1338 个 4.x 骨架都这么比过(外加两个版本的运行时),见 docs/SPINE-BINARY.md 第 11 节。
+ */
+const REAL_AXES = [
+  'E:/UnityProject/Cooking12/Cooking12/Assets/Export/Hospital/Maps/Map104/Spine/redwine.skel.bytes',
+  'E:/UnityProject/Cooking12/Cooking12/Assets/Export/OrderGame/spine/cucumber.skel.bytes',
+]
+
+describe.skipIf(!REAL_AXES.every(existsSync))('位移 / 缩放 / 斜切:真实骨架(本机才有)', () => {
+  it.each(REAL_AXES)('4.1 → 3.8:每根骨骼的位移 / 缩放 / 斜切和原文件差在容差里 %s', (file) => {
+    const raw = readSkeletonPart(new Uint8Array(readFileSync(file)))
+    const { part, issues } = convertSkeleton(raw, '3.8')
+    expect(issues.some((i) => i.message.includes('分段拟合') || i.message.includes('合成了一条'))).toBe(true)
+    expect(issues.filter((i) => i.level === 'loss' && /\.(translate|scale|shear)\[/.test(i.path))).toEqual([])
+    // 同一根骨骼每族只剩一条时间轴(重复的时间轴除外 —— 原文件里就有的)
+    const worst = worstLocal(raw, roundTrip(part))
+    expect(worst.translate).toBeLessThan(0.26)
+    expect(worst.scale).toBeLessThan(0.0011)
+    expect(worst.shear).toBeLessThan(0.06)
   })
 })
 
