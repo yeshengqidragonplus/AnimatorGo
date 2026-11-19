@@ -5,7 +5,10 @@ import { lastPerProperty } from '../spine-format/duplicateTimelines.ts'
 import { isChainScale, measurePath, pathLayout, pathShapeSupported, pathStateAt, pathSupported, positionsOnPath, type PathState } from './pathConstraint.ts'
 import { slotAttachmentsAt } from './slots.ts'
 import { attachmentVertices } from './vertices.ts'
-import { applyPoint, applyVector, boneWorld, IDENTITY, invert, localsAt, setupLocals, shortestDegrees, timelineValue, type Affine, type BoneLocal } from './pose.ts'
+import {
+  applyPoint, boneWorld, IDENTITY, inheritMode, invert, localsAt, MODE_NO_ROTATION_OR_REFLECTION, MODE_NO_SCALE, MODE_NO_SCALE_OR_REFLECTION,
+  MODE_ONLY_TRANSLATION, setupLocals, shortestDegrees, timelineValue, type Affine, type BoneLocal, type PoseOptions,
+} from './pose.ts'
 
 /**
  * Spine 约束的求值:IK(一根 / 两根骨骼)、transform 约束和 path 约束。输入是「绑定姿势 + 骨骼时间轴」的局部值(pose.ts 的 localsAt),
@@ -18,16 +21,24 @@ import { applyPoint, applyVector, boneWorld, IDENTITY, invert, localsAt, setupLo
  * IK 是「让骨骼(链)的末端落在目标上」,transform 约束是「把目标骨骼的世界旋转 / 位移 / 缩放 / 斜切按比例拷给受约束的骨骼」。
  * 文档没说死的地方(软化曲线、混合时角度怎么取最短路径、偏移量在镜像时的符号)由标准答案定:
  * `tools/spine-oracle/` 把用户工程里的 Spine 运行时当黑盒,导出真实骨架各时刻的骨骼世界矩阵,`constraints.oracle.test.ts` 逐根骨骼比。
+ * 真实骨架凑不出对照组的(非默认继承的骨骼 × 各种父骨骼 × 各种约束、世界空间的约束留下的局部值)靠合成探针:
+ * 自己造骨架让运行时算一遍(`tools/spine-oracle/probes.mjs`),`constraints.probe.test.ts` 比。规则汇总在 docs/CONSTRAINTS.md 第 2 节。
  *
  * ## 求值顺序
  *
- * 三类约束共用一个 `order`,从小到大依次作用,细节见 applyConstraints。transform 约束直接改世界矩阵,再相对父骨骼折回局部值
- * (旋转 + 缩放 + shearY,二维矩阵总能这样拆)。
+ * 三类约束共用一个 `order`,从小到大依次作用,细节见 applyConstraints。transform / path 约束直接改世界矩阵,世界矩阵以它当场算出来的为准;
+ * 同时给骨骼留一份局部值(给排在后面的约束、4.x 的重算用)—— 那份局部值照运行时的拆法来,不是精确的反解,见 appliedFromWorld。
+ *
+ * ## 继承模式
+ *
+ * 默认按 Spine 的规则算五种继承模式(pose.ts 的 boneWorld + exactInherit),结果和运行时一致。烘焙传 `plainInherit`:
+ * 三种「不继承旋转 / 缩放」的模式按完整继承算 —— 引擎的节点表达不了,产物里那些骨骼就是那么摆的(SolveOptions)。
  *
  * ## 没做的
  *
  * - path 约束只做了真实骨架里用到的那几种模式,见 pathConstraint.ts
- * - 继承模式非默认的骨骼上的 IK(真实骨架里没有)按默认继承算
+ * - 两根骨骼的 IK,**上面那根**是非默认继承的(真实骨架里没有):它的父骨骼带不等比缩放 / 镜像 / 斜切时和运行时对不上(合成探针)
+ * - transform 约束混斜切时,受约束的骨骼和目标一个带镜像一个不带:两轴夹角正好差 180°,往哪边转由 float32 的舍入定,对不上是抛硬币
  * - 皮肤专属(`skinRequired`)的骨骼 / 约束按传进来的皮肤决定用不用(activeUnder);导出时只能按初始皮肤烘一份
  */
 
@@ -135,52 +146,100 @@ export function decompose(m: Affine): BoneLocal {
   }
 }
 
-/** 骨骼的新世界矩阵 → 相对(当前的)父骨骼的局部矩阵。只继承位置的骨骼,线性部分本来就不经过父骨骼 */
-function toLocalMatrix(bone: BoneRecord, world: readonly Affine[], next: Affine): Affine | null {
-  if (bone.parent < 0) return next
-  const inv = invert(world[bone.parent]!)
+/**
+ * 世界空间的约束(transform / path)改完一根骨骼的世界矩阵之后,**运行时给它留下的局部值**(Spine 叫 applied transform)。
+ * 以后读它的地方:排在后面的 IK(旋转 / 缩放 / 斜切从这里起算)、局部空间的 transform 约束、4.x 里父骨骼又被别的约束改了之后的重算。
+ *
+ * ⚠️ **不是精确的反解**,照运行时的输出定的(合成探针:五种继承模式 × 父骨骼只转 / 不等比 / 镜像 / 斜切 × 局部值带缩放 / 负缩放 / 斜切,
+ * 另放一根骨骼用局部空间的 transform 约束把这份局部值读出来;两个版本的运行时一样):
+ * - **一律按默认继承反解**(父矩阵的逆乘上去),不看骨骼自己的继承模式 —— 非默认继承的骨骼,这份局部值接回去还原不出刚才的世界矩阵
+ * - 约束只改了位置、线性部分没动,也照样重拆,不是原样留着
+ * - 拆法丢信息:scaleX = x 轴的长度(恒正);scaleY = 面积 ÷ scaleX,是 y 轴**垂直于 x 轴的那个分量**(带符号),不是 y 轴的长度;
+ *   shearY = atan2(两轴的点积, 面积),符号和「接回去还原得出」的那个相反;shearX = 0。
+ *   两根轴垂直、不带镜像时接回去和原来一样;带斜切的 y 轴变短、歪到另一边,带镜像的(包括负缩放的骨骼)镜像没了
+ * - x 轴缩没了(长度 ≤ 1e-4):scaleX = 0,scaleY = y 轴的长度,旋转 = 90° − y 轴的朝向,shearY = 0
+ *
+ * 所以世界矩阵以约束当场算出来的为准;这份局部值只在上面那三个地方起作用。导出时烘焙不用它摆姿势(还原不出世界矩阵的由世界矩阵精确反解,见 prepare.ts)。
+ */
+function appliedFromWorld(bone: BoneRecord, world: readonly Affine[], next: Affine): BoneLocal | null {
+  const inv = bone.parent < 0 ? IDENTITY : invert(world[bone.parent]!)
   if (inv === null) return null
   const p = applyPoint(inv, next.x, next.y)
-  if (bone.transformMode === 1) return { a: next.a, b: next.b, c: next.c, d: next.d, x: p.x, y: p.y }
-  return { a: inv.a * next.a + inv.b * next.c, b: inv.a * next.b + inv.b * next.d, c: inv.c * next.a + inv.d * next.c, d: inv.c * next.b + inv.d * next.d, x: p.x, y: p.y }
+  const a = inv.a * next.a + inv.b * next.c
+  const b = inv.a * next.b + inv.b * next.d
+  const c = inv.c * next.a + inv.d * next.c
+  const d = inv.c * next.b + inv.d * next.d
+  const scaleX = Math.hypot(a, c)
+  if (scaleX <= 1e-4) return { x: p.x, y: p.y, rotation: 90 - Math.atan2(d, b) / DEG, scaleX: 0, scaleY: Math.hypot(b, d), shearX: 0, shearY: 0 }
+  const area = a * d - b * c
+  return { x: p.x, y: p.y, rotation: Math.atan2(c, a) / DEG, scaleX, scaleY: area / scaleX, shearX: 0, shearY: Math.atan2(a * b + c * d, area) / DEG }
 }
 
 // ─── IK ──────────────────────────────────────────────────────────────────────
 
-/** 一根骨骼的 IK:转到 x 轴指向目标;compress / stretch 时把骨骼缩 / 拉到正好够着 */
-function applyIkOne(part: SkeletonPart, locals: BoneLocal[], world: readonly Affine[], c: IkRecord, state: IkState): void {
+/**
+ * 一根骨骼的 IK:转到 x 轴指向目标;compress / stretch 时把骨骼缩 / 拉到正好够着。
+ * 方向在哪个坐标系里量跟继承模式走:默认继承和不继承缩放的在父骨骼的坐标系里(后者的 x 轴方向 = 局部旋转方向经父矩阵变换,所以算法一样),
+ * 只继承位置的在世界里,不继承旋转的见下面那一支。
+ */
+function applyIkOne(part: SkeletonPart, locals: BoneLocal[], world: readonly Affine[], c: IkRecord, state: IkState, pose: PoseOptions): void {
   const index = c.bones[0]!
   const bone = part.bones[index]!
   const local = locals[index]!
-  const inv = invert(bone.parent < 0 ? IDENTITY : world[bone.parent]!)
+  const parent = bone.parent < 0 ? IDENTITY : world[bone.parent]!
+  const inv = invert(parent)
   if (inv === null) return
   // 目标在父空间里、相对骨骼原点的位置 —— 父空间里骨骼的 x 轴方向就是 rotation + shearX
   const target = world[c.target]!
+  const mode = inheritMode(bone, pose)
   let dx: number
   let dy: number
-  if (bone.transformMode === 1) {
+  /** 方向是在转过的坐标系里量的话,那个坐标系自己的朝向(度) */
+  let frameAngle = 0
+  if (mode === MODE_ONLY_TRANSLATION) {
     // 只继承位置的骨骼:自己的轴就是世界的轴,方向直接在世界里量(对照 4.1 的标准答案:maomao 的 tou10)
     dx = target.x - world[index]!.x
     dy = target.y - world[index]!.y
+  } else if (mode === MODE_NO_ROTATION_OR_REFLECTION) {
+    // 不继承旋转的骨骼:父骨骼的旋转和镜像不作用在它身上、缩放作用(见 pose.ts 的 stretchOf)。目标折到「父矩阵去掉镜像和斜切」的坐标系里
+    // (x 轴照旧,y 轴 = x 轴转 90°、长度取面积 ÷ x 轴长),量出来的方向再加上那个坐标系自己的朝向。
+    // ⚠️ 骨骼原点取的是它的局部位置**直接当成那个坐标系里的坐标**,不是它真正的世界位置 —— 父矩阵带镜像 / 斜切时两者不是一个点,
+    // 骨骼并不正对着目标(对照标准答案:chef_man2 的 bone15,角色翻面的那几条动画里差 17°;父矩阵不带镜像 / 斜切时就是真正的位置)
+    const n = Math.hypot(parent.a, parent.c)
+    const across = n < 1e-12 ? 0 : Math.abs(parent.a * parent.d - parent.b * parent.c) / n
+    if (across < 1e-12) return
+    const vx = target.x - parent.x
+    const vy = target.y - parent.y
+    dx = (parent.a * vx + parent.c * vy) / (n * n) - local.x
+    dy = (parent.a * vy - parent.c * vx) / (n * across) - local.y
+    frameAngle = Math.atan2(parent.c, parent.a) / DEG
   } else {
     const p = applyPoint(inv, target.x, target.y)
     dx = p.x - local.x
     dy = p.y - local.y
   }
-  let wanted = Math.atan2(dy, dx) / DEG - local.shearX
-  if (local.scaleX < 0) wanted += 180
+  // 还差多少度。⚠️ **只折一次 ±360°**,不是折到最近的那一圈:局部旋转写到 ±180° 以外的骨骼(4.x 的动画可以转好几圈)、
+  // 或者不继承旋转的骨骼(多加了一项父骨骼的朝向),折完可能还在 ±180° 以外,mix 不到 1 时就是绕远路转过去的
+  // (对照合成探针:不继承旋转 + scaleX 为负 + mix 0.6 的一个装置,运行时转了 273.7° × 0.6,不是 −86.3° × 0.6)
+  let turn = Math.atan2(dy, dx) / DEG + frameAngle - local.shearX - local.rotation
+  if (local.scaleX < 0) turn += 180
+  if (turn > 180) turn -= 360
+  else if (turn < -180) turn += 360
   let scaleX = local.scaleX
   let scaleY = local.scaleY
   if (state.compress || state.stretch) {
-    const length = bone.length * Math.abs(scaleX)
-    const distance = Math.hypot(dx, dy)
+    // 骨骼有多长:length × scaleX,**带符号** —— scaleX 是负数的骨骼既不压也不拉(对照合成探针,两个版本都是)
+    const length = bone.length * scaleX
+    // 离目标多远:和方向在同一个坐标系里量;不继承缩放的骨骼父骨骼的缩放作用不到它身上,直接在世界里量(对照标准答案:Motou 的 motou_8)
+    const unscaled = mode === MODE_NO_SCALE || mode === MODE_NO_SCALE_OR_REFLECTION
+    const distance = unscaled ? Math.hypot(target.x - world[index]!.x, target.y - world[index]!.y) : Math.hypot(dx, dy)
     if (length > 1e-4 && ((state.compress && distance < length) || (state.stretch && distance > length))) {
       const s = (distance / length - 1) * state.mix + 1
       scaleX *= s
       if (c.uniform) scaleY *= s
     }
   }
-  locals[index] = { ...local, rotation: local.rotation + wrapDegrees(wanted - local.rotation) * state.mix, scaleX, scaleY }
+  locals[index] = { ...local, rotation: local.rotation + turn * state.mix, scaleX, scaleY }
 }
 
 /**
@@ -202,7 +261,7 @@ function softened(distance: number, reach: number, softness: number): number {
  * 先找 r 使末端到 O 的距离等于目标距离(弯向 bendDirection 那一侧),再把上臂转到末端对准目标。
  * 上臂缩放不等比时距离不是 r 的简单函数,所以统一用「扫一遍 + 二分」解,等比时和余弦定理的结果一样。
  */
-function applyIkTwo(part: SkeletonPart, locals: BoneLocal[], world: readonly Affine[], c: IkRecord, state: IkState): void {
+function applyIkTwo(part: SkeletonPart, locals: BoneLocal[], world: readonly Affine[], c: IkRecord, state: IkState, pose: PoseOptions): void {
   const upperIndex = c.bones[0]!
   const lowerIndex = c.bones[1]!
   const upper = part.bones[upperIndex]!
@@ -224,10 +283,20 @@ function applyIkTwo(part: SkeletonPart, locals: BoneLocal[], world: readonly Aff
   const cy = uniformScale && !(state.stretch && part.header.major !== '3.8') ? lowerLocal.y : 0
   const len = lower.length * lowerLocal.scaleX
 
+  // 前臂的原点就在上臂的原点上(上臂那一段长度是 0):弯不弯都一样,退化成只对上臂做一根骨骼的 IK(不压缩、不 uniform),
+  // 前臂的旋转归零(对照 3.8 的标准答案:summergirl 的 bone31 / bone30;合成探针里两个版本都是,归零不看 mix)
+  if (Math.hypot(sx * cx, sy * lowerLocal.y) < 1e-4) {
+    applyIkOne(part, locals, world, { ...c, bones: [upperIndex], uniform: false }, { ...state, compress: false }, pose)
+    locals[lowerIndex] = { ...lowerLocal, rotation: 0 }
+    return
+  }
+
   const tipAt = (r: number) => ({ x: sx * (cx + len * Math.cos(r)), y: sy * (cy + len * Math.sin(r)) })
   const reachAt = (r: number) => { const t = tipAt(r); return Math.hypot(t.x, t.y) }
   // 两段共线、伸到最长时前臂的局部旋转;弯向哪边:父空间里的转向 = 局部转向 × 上臂缩放的手性
-  const straight = Math.abs(len) < 1e-9 || Math.hypot(cx, cy) < 1e-9 ? 0 : Math.atan2(cy / len, cx / len)
+  // 前臂长度是 0(末端就是它自己的原点,转到哪儿都够得着)时照样取「朝着上臂 → 前臂原点的方向」,不是不转
+  // (对照 4.1 的标准答案:Male_elderly 套 cake/1 时的 arm_L4,两根骨骼长度都是 0)
+  const straight = Math.hypot(cx, cy) < 1e-9 ? 0 : Math.abs(len) < 1e-9 ? Math.atan2(cy, cx) : Math.atan2(cy / len, cx / len)
   const side = (state.bendDirection < 0 ? -1 : 1) * (sx * sy < 0 ? -1 : 1)
   const rAt = (bend: number) => straight + side * bend
 
@@ -326,10 +395,13 @@ function applyIkTwo(part: SkeletonPart, locals: BoneLocal[], world: readonly Aff
 
 /**
  * 世界空间的 transform 约束:依次拷旋转、位移、缩放、斜切,各按自己的 mix;relative 是「加上目标的量」而不是「靠向目标的量」。
- * ⚠️ mix 是负数时:旋转、位移照算(往反方向推,真实骨架里位移 mix −1 / −0.5 的不少),**缩放不生效**(对照标准答案:
- * sit_fatwoman 的 cover3 位移和缩放的 mix 都是 −0.5,位置动了、缩放没动);斜切没有样本,按缩放处理
+ * ⚠️ relative 的位移加的是**目标的世界位置**(连同偏移量),不只是偏移量 —— 对照合成探针定的(真实骨架里 relative 又带位移的没有)。
+ * ⚠️ mix 是负数时(对照标准答案):旋转、位移两个版本都照算(往反方向推,真实骨架里位移 mix −1 / −0.5 的不少);
+ * **缩放 3.8 不生效、4.x 照算**(同一个 sit_fatwoman 的 cover3,位移和缩放的 mix 都是 −0.5:3.8 的运行时里位置动了、缩放没动,
+ * 4.1 的运行时里缩放也跟着往反方向走;furry 一家的 body9 也是);斜切两个版本都要大于 0 才生效(合成探针)
  */
 function applyTransformWorld(part: SkeletonPart, locals: BoneLocal[], world: Affine[], c: TransformRecord, state: TransformState): void {
+  const scales = part.header.major === '3.8' ? (mix: number) => mix > 0 : (mix: number) => mix !== 0
   const target = world[c.target]!
   // 目标被镜像时,角度偏移量跟着反号
   const mirrored = target.a * target.d - target.b * target.c > 0 ? 1 : -1
@@ -339,7 +411,6 @@ function applyTransformWorld(part: SkeletonPart, locals: BoneLocal[], world: Aff
     const bone = part.bones[index]!
     const before = world[index]!
     let { a, b, c: cc, d, x, y } = before
-    let linear = false
 
     if (state.mixRotate !== 0) {
       let r = Math.atan2(target.c, target.a) + offsetRotation
@@ -348,34 +419,30 @@ function applyTransformWorld(part: SkeletonPart, locals: BoneLocal[], world: Aff
       const cos = Math.cos(r)
       const sin = Math.sin(r)
       ;[a, b, cc, d] = [cos * a - sin * cc, cos * b - sin * d, sin * a + cos * cc, sin * b + cos * d]
-      linear = true
     }
     if (state.mixX !== 0 || state.mixY !== 0) {
+      const p = applyPoint(target, c.offsetX, c.offsetY)
       if (c.relative) {
-        const v = applyVector(target, c.offsetX, c.offsetY)
-        x += v.x * state.mixX
-        y += v.y * state.mixY
+        x += p.x * state.mixX
+        y += p.y * state.mixY
       } else {
-        const p = applyPoint(target, c.offsetX, c.offsetY)
         x += (p.x - x) * state.mixX
         y += (p.y - y) * state.mixY
       }
     }
-    if (state.mixScaleX > 0) {
+    if (scales(state.mixScaleX)) {
       const s = Math.hypot(a, cc)
       const ts = Math.hypot(target.a, target.c)
       const k = c.relative ? (ts - 1 + c.offsetScaleX) * state.mixScaleX + 1 : s > 1e-5 ? (s + (ts - s + c.offsetScaleX) * state.mixScaleX) / s : 1
       a *= k
       cc *= k
-      linear = true
     }
-    if (state.mixScaleY > 0) {
+    if (scales(state.mixScaleY)) {
       const s = Math.hypot(b, d)
       const ts = Math.hypot(target.b, target.d)
       const k = c.relative ? (ts - 1 + c.offsetScaleY) * state.mixScaleY + 1 : s > 1e-5 ? (s + (ts - s + c.offsetScaleY) * state.mixScaleY) / s : 1
       b *= k
       d *= k
-      linear = true
     }
     if (state.mixShearY > 0) {
       // 两根轴之间的夹角:目标的(relative 时减掉正交的 90°)靠过去 / 加上去
@@ -386,15 +453,12 @@ function applyTransformWorld(part: SkeletonPart, locals: BoneLocal[], world: Aff
       const s = Math.hypot(b, d)
       b = Math.cos(angle) * s
       d = Math.sin(angle) * s
-      linear = true
     }
 
     const next: Affine = { a, b, c: cc, d, x, y }
-    const localMatrix = toLocalMatrix(bone, world, next)
+    const applied = appliedFromWorld(bone, world, next)
     world[index] = next
-    if (localMatrix === null) continue
-    // 线性部分没动就只改位置 —— 不经过拆矩阵,旋转 / 缩放 / 斜切原样留着
-    locals[index] = linear ? decompose(localMatrix) : { ...locals[index]!, x: localMatrix.x, y: localMatrix.y }
+    if (applied !== null) locals[index] = applied
   }
 }
 
@@ -481,7 +545,6 @@ function applyPath(part: SkeletonPart, locals: BoneLocal[], world: Affine[], c: 
     const bone = part.bones[index]!
     const at = positions[i]!
     let { a, b, c: cc, d, x, y } = world[index]!
-    let linear = false
     if (translate) {
       x += (at.x - x) * state.mixX
       y += (at.y - y) * state.mixY
@@ -496,22 +559,21 @@ function applyPath(part: SkeletonPart, locals: BoneLocal[], world: Affine[], c: 
         const k = (Math.hypot(dx, dy) / length - 1) * state.mixRotate + 1
         a *= k
         cc *= k
-        linear = true
       }
-      angle = Math.atan2(dy, dx)
+      // 到下一个位置的间距不是正的(骨骼长度 + spacing ≤ 0,下一个位置和这个重合或者落在后面):方向取路径在下一个位置的切线,
+      // 不取「指向下一个位置」—— 不然骨骼掉头朝后(对照标准答案:7037_01_18 的 first_confirm,间距从 −134 动画到 0,过程中短的骨骼间距为负)
+      angle = lengths[i + 1]! - lengths[i]! < 1e-5 ? next.angle : Math.atan2(dy, dx)
     }
     if (rotate) {
       const r = wrapRadians(angle - Math.atan2(cc, a) + offset) * state.mixRotate
       const cos = Math.cos(r)
       const sin = Math.sin(r)
       ;[a, b, cc, d] = [cos * a - sin * cc, cos * b - sin * d, sin * a + cos * cc, sin * b + cos * d]
-      linear = true
     }
     const next: Affine = { a, b, c: cc, d, x, y }
-    const localMatrix = toLocalMatrix(bone, world, next)
+    const applied = appliedFromWorld(bone, world, next)
     world[index] = next
-    if (localMatrix === null) return
-    locals[index] = linear ? decompose(localMatrix) : { ...locals[index]!, x: localMatrix.x, y: localMatrix.y }
+    if (applied !== null) locals[index] = applied
   })
 }
 
@@ -548,6 +610,15 @@ export function activeUnder(part: SkeletonPart, skin: string | undefined): { bon
   }
 }
 
+export interface SolveOptions {
+  /**
+   * 三种「不继承旋转 / 缩放」的继承模式按完整继承算,整个求解在「引擎里实际摆出来的那个世界」里做。默认不开 = 按 Spine 的规则算,
+   * 结果和运行时一致。烘焙开着它:引擎的节点表达不了这三种继承,产物里这些骨骼是按完整继承摆的(导出器报 approximated),
+   * 约束的目标 / 受约束的骨骼在它们下面时,得跟着产物里实际的位置解,不然受约束的部件和这些骨骼上的部件对不上。
+   */
+  readonly plainInherit?: boolean
+}
+
 export interface ConstrainedPose {
   /** 约束作用之后每根骨骼的局部值 */
   readonly locals: BoneLocal[]
@@ -572,9 +643,10 @@ export function constrainedBones(part: SkeletonPart): Set<number> {
  * - **3.8** 由原始局部值重算:一个约束改了某根骨骼之后,以前作用在它后代上的约束结果就没了(头上的约束排在身体的约束前面,等于白做)
  * - **4.x** 约束改过的局部值留着,只是接到父骨骼的新矩阵上:以前的约束结果跟着父骨骼一起动(对照 4.1 的标准答案:chef_woman1 的 body_B)
  */
-export function applyConstraints(part: SkeletonPart, base: readonly BoneLocal[], animation: AnimationData | null, time: number, skin?: string): ConstrainedPose {
+export function applyConstraints(part: SkeletonPart, base: readonly BoneLocal[], animation: AnimationData | null, time: number, skin?: string, options: SolveOptions = {}): ConstrainedPose {
   const bones = part.bones
   const count = bones.length
+  const pose: PoseOptions = { exactInherit: options.plainInherit !== true }
   const locals = base.map((l) => ({ ...l }))
   const forgetful = part.header.major === '3.8'
   const world: Affine[] = new Array<Affine>(count).fill(IDENTITY)
@@ -585,7 +657,7 @@ export function applyConstraints(part: SkeletonPart, base: readonly BoneLocal[],
   const children: number[][] = bones.map(() => [])
   bones.forEach((b, i) => { if (b.parent >= 0) children[b.parent]!.push(i) })
 
-  const place = (i: number) => { world[i] = boneWorld(bones[i]!, locals[i]!, bones[i]!.parent < 0 ? null : world[bones[i]!.parent]!) }
+  const place = (i: number) => { world[i] = boneWorld(bones[i]!, locals[i]!, bones[i]!.parent < 0 ? null : world[bones[i]!.parent]!, pose) }
   /** 重算一根骨骼的世界矩阵。3.8:由原始局部值算,以前约束留在它身上的结果作废;4.x:约束改过的局部值留着,只是接到父骨骼的新矩阵上 */
   const compute = (i: number) => {
     if (forgetful) locals[i] = { ...base[i]! }
@@ -623,8 +695,8 @@ export function applyConstraints(part: SkeletonPart, base: readonly BoneLocal[],
       if (c.bones.length > 1 && !seen[last]) compute(last)
       const state = ikStateAt(part, item.index, animation, time)
       if (state.mix !== 0) {
-        if (c.bones.length === 1) applyIkOne(part, locals, world, c, state)
-        else applyIkTwo(part, locals, world, c, state)
+        if (c.bones.length === 1) applyIkOne(part, locals, world, c, state, pose)
+        else applyIkTwo(part, locals, world, c, state, pose)
         place(first)
         if (last !== first) place(last)
       }
@@ -666,17 +738,17 @@ export function applyConstraints(part: SkeletonPart, base: readonly BoneLocal[],
   return { locals, world }
 }
 
-export function constrainedLocalsAt(part: SkeletonPart, animation: AnimationData | null, time: number, skin?: string): BoneLocal[] {
+export function constrainedLocalsAt(part: SkeletonPart, animation: AnimationData | null, time: number, skin?: string, options: SolveOptions = {}): BoneLocal[] {
   const base = animation === null ? setupLocals(part.bones) : localsAt(part, animation, time)
-  return applyConstraints(part, base, animation, time, skin).locals
+  return applyConstraints(part, base, animation, time, skin, options).locals
 }
 
 /** setup 姿势下(约束也作用)每根骨骼的世界矩阵 */
-export function constrainedSetup(part: SkeletonPart, skin?: string): Affine[] {
-  return applyConstraints(part, setupLocals(part.bones), null, 0, skin).world
+export function constrainedSetup(part: SkeletonPart, skin?: string, options: SolveOptions = {}): Affine[] {
+  return applyConstraints(part, setupLocals(part.bones), null, 0, skin, options).world
 }
 
 /** 动画在时间 t 时(约束也作用)每根骨骼的世界矩阵 */
-export function constrainedPoseAt(part: SkeletonPart, animation: AnimationData, time: number, skin?: string): Affine[] {
-  return applyConstraints(part, localsAt(part, animation, time), animation, time, skin).world
+export function constrainedPoseAt(part: SkeletonPart, animation: AnimationData, time: number, skin?: string, options: SolveOptions = {}): Affine[] {
+  return applyConstraints(part, localsAt(part, animation, time), animation, time, skin, options).world
 }

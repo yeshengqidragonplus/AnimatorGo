@@ -221,4 +221,37 @@ describe.each(['3.8.99', '4.1.24'] as const)('约束烘成关键帧(%s)', (versi
     // 不指定:默认皮肤是空的,初始皮肤取第一套具名皮肤(和三个导出器同一条规则)
     expect(run().issues).toEqual(['approximated:ik.reach'])
   })
+
+  it('约束的目标挂在「不继承旋转」的骨骼下面:求解器按 Spine 的规则算,烘焙跟着引擎里(按完整继承摆)的位置解 —— 两者不同,报出来', () => {
+    const raw = skeleton(version, {
+      bones: [
+        { name: 'root' },
+        { name: 'body', parent: 'root', rotation: 90 },
+        // 盘子不跟着身体转;把手在盘子的右边
+        { name: 'plate', parent: 'body', x: 100, transform: 'noRotationOrReflection' },
+        { name: 'handle', parent: 'plate', x: 50 },
+        { name: 'arm', parent: 'root', length: 80 },
+      ],
+      ik: [{ name: 'hold', bones: ['arm'], target: 'handle' }],
+      animations: {},
+    })
+    const degrees = (m: Affine) => (Math.atan2(m.c, m.a) * 180) / Math.PI
+    // Spine:盘子在 (0, 100)、没转,把手在 (50, 100),胳膊指向它
+    const spine = constrainedSetup(raw)
+    expect(spine[3]!.x).toBeCloseTo(50, 6)
+    expect(spine[3]!.y).toBeCloseTo(100, 6)
+    expect(degrees(spine[4]!)).toBeCloseTo((Math.atan2(100, 50) * 180) / Math.PI, 6)
+
+    // 引擎里盘子跟着身体转了 90°,把手在 (0, 150):烘出来的胳膊指着那儿(和产物里的盘子对得上,和 Spine 不一样)
+    const issues = new IssueCollector()
+    const baked = prepareForEngine(raw, issues)
+    const engine = setupPose(baked)
+    expect(engine[3]!.x).toBeCloseTo(0, 6)
+    expect(engine[3]!.y).toBeCloseTo(150, 6)
+    expect(degrees(engine[4]!)).toBeCloseTo(90, 4)
+    constrainedSetup(raw, undefined, { plainInherit: true }).forEach((m, i) => expect(gap(m, engine[i]!), raw.bones[i]!.name).toBeLessThan(1e-6))
+    const report = issues.all.find((i) => i.path === 'ik.hold')!
+    expect(report.level).toBe('approximated')
+    expect(report.message).toContain('非默认继承')
+  })
 })

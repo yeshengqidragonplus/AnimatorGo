@@ -13,9 +13,10 @@ import { lastPerProperty } from '../spine-format/duplicateTimelines.ts'
  * - 骨骼时间轴:rotate / translate / scale / shear,以及 4.x 拆开的 X / Y 单分量版
  * - 曲线:线性、阶梯、贝塞尔。**3.8 的控制点是归一化的,4.x 是绝对的**,两套都认
  * - **3.8 的旋转走最短路径**(相邻两帧差超过 180° 时折回来),4.x 不折
- * - 继承模式:默认与 onlyTranslation。其余三种(noRotationOrReflection / noScale /
- *   noScaleOrReflection)按默认算 —— 导出器已经对这些骨骼报了 approximated
- * - **不做约束**:IK / transform / path 一律不应用。调用方要知道这一点
+ * - 继承模式:默认与 onlyTranslation 总是按 Spine 的算。其余三种(noRotationOrReflection / noScale /
+ *   noScaleOrReflection)**默认按完整继承算** —— 引擎的节点表达不了,导出的产物就是这么摆的,导出器对这些骨骼报了 approximated;
+ *   要 Spine 真正的姿势开 `exactInherit`(规则对照运行时的输出定的,见 stretchOf / unscaledAxes),约束求解器默认开着
+ * - **不做约束**:IK / transform / path 一律不应用(那是 constraints.ts)。调用方要知道这一点
  *
  * ## 时间轴语义(见 docs/FORMAT.md)
  *
@@ -85,8 +86,11 @@ export interface BoneLocal {
 const DEG = Math.PI / 180
 
 /** Spine 的继承模式(BoneData.transformMode) */
-const MODE_NORMAL = 0
-const MODE_ONLY_TRANSLATION = 1
+export const MODE_NORMAL = 0
+export const MODE_ONLY_TRANSLATION = 1
+export const MODE_NO_ROTATION_OR_REFLECTION = 2
+export const MODE_NO_SCALE = 3
+export const MODE_NO_SCALE_OR_REFLECTION = 4
 
 export interface PoseOptions {
   /**
@@ -96,6 +100,79 @@ export interface PoseOptions {
    * 要算「Unity 那边实际会得到的姿势」时开这个,算「Spine 真正的姿势」时关。
    */
   readonly unityCompatible?: boolean
+  /**
+   * 三种「不继承旋转 / 缩放」的继承模式按 Spine 的规则算(见 stretchOf / unscaledAxes)。不开的话它们按完整继承算 ——
+   * 引擎的节点只有完整继承,导出的产物里这些骨骼就是那样摆的。`unityCompatible` 开着时这一项不起作用。
+   */
+  readonly exactInherit?: boolean
+}
+
+/** 二维矩阵的线性部分 */
+export interface Linear {
+  readonly a: number
+  readonly b: number
+  readonly c: number
+  readonly d: number
+}
+
+/** 这次求值里一根骨骼实际按哪种继承模式算(见 PoseOptions) */
+export function inheritMode(bone: BoneRecord, options: PoseOptions = {}): number {
+  if (options.unityCompatible === true) return MODE_NORMAL
+  if (bone.transformMode >= MODE_NO_ROTATION_OR_REFLECTION && options.exactInherit !== true) return MODE_NORMAL
+  return bone.transformMode
+}
+
+/**
+ * 「不继承旋转 / 镜像」(noRotationOrReflection)的骨骼接在什么上面:父骨骼的**缩放留着,旋转和镜像拿掉**。
+ *
+ * 父矩阵 x 轴的方向记作 u、长度 n。结果是「沿 u 放大 n 倍、沿垂直于 u 的方向放大 面积 ÷ n 倍、不转」的对称矩阵 ——
+ * 缩放是沿父骨骼实际的朝向加上去的(不是沿世界的 x / y);父矩阵两根轴不垂直(祖先缩放不均匀)时垂直方向取面积 ÷ n,斜切不带过来;
+ * 面积取绝对值,所以镜像也不带。骨骼的世界线性部分 = 这个矩阵 · 自己的局部线性部分。
+ *
+ * 对照两个版本的运行时定的(合成探针:父骨骼只转 / 等比 / 不等比 / 三种镜像 / 斜切 / 祖先不等比,各配五种局部值,差 5e-6);
+ * 试过又否掉的:沿世界轴缩放、留着斜切、垂直方向取 y 轴自己的长度。
+ */
+export function stretchOf(parent: Linear): Linear {
+  const n = Math.hypot(parent.a, parent.c)
+  if (n <= 0.01) {
+    // 父矩阵的 x 轴缩没了(长度 ≤ 0.01):只剩一个方向上有东西 —— 长度取父 y 轴的,方向是父 y 轴**左右镜像**之后的那条线
+    // (对照合成探针:父骨骼 scaleX = 0 / 4e-6 / 4e-5 都走这一支;父骨骼没转时就是「x 方向压扁、y 方向照旧」)
+    const m = Math.hypot(parent.b, parent.d)
+    if (m < 1e-12) return { a: 0, b: 0, c: 0, d: 0 }
+    const vx = -parent.b / m
+    const vy = parent.d / m
+    return { a: m * vx * vx, b: m * vx * vy, c: m * vx * vy, d: m * vy * vy }
+  }
+  const ux = parent.a / n
+  const uy = parent.c / n
+  const across = Math.abs(parent.a * parent.d - parent.b * parent.c) / n
+  return {
+    a: n * ux * ux + across * uy * uy,
+    b: (n - across) * ux * uy,
+    c: (n - across) * ux * uy,
+    d: n * uy * uy + across * ux * ux,
+  }
+}
+
+/**
+ * 「不继承缩放」(noScale / noScaleOrReflection)的骨骼两根轴的朝向:x 轴 = 自己的局部旋转方向经父矩阵变换之后的方向(只取方向,长度归一),
+ * y 轴垂直于它;父矩阵带镜像时 noScale 的 y 轴跟着翻过去,noScaleOrReflection 不翻。自己的缩放 / 斜切再加在这两根轴上
+ * (世界线性部分 = 这两根轴 · 「旋转取 0 的局部线性部分」)。对照两个版本的运行时定的(同 stretchOf 的探针,差 1e-6);
+ * 试过又否掉的:直接取父骨骼 x 轴的朝向再加自己的旋转(父矩阵缩放不等比时不对)。
+ */
+export function unscaledAxes(parent: Linear, rotation: number, reflect: boolean): Linear {
+  const cos = Math.cos(DEG * rotation)
+  const sin = Math.sin(DEG * rotation)
+  let ux = parent.a * cos + parent.b * sin
+  let uy = parent.c * cos + parent.d * sin
+  // 方向缩没了(父骨骼整个缩到 0)就不归一 —— 骨骼跟着缩没,不会凭空变回单位长(对照标准答案:jiesuan_xianzi 的 bone44)
+  const n = Math.hypot(ux, uy)
+  if (n > 1e-5) {
+    ux /= n
+    uy /= n
+  }
+  const side = reflect && parent.a * parent.d - parent.b * parent.c < 0 ? -1 : 1
+  return { a: ux, b: -uy * side, c: uy, d: ux * side }
 }
 
 /** 一根骨骼的世界矩阵:局部值接到父骨骼的世界矩阵上(根骨骼传 null) */
@@ -110,11 +187,24 @@ export function boneWorld(bone: BoneRecord, l: BoneLocal, parent: Affine | null,
   const ld = Math.sin(DEG * rotationY) * l.scaleY
   if (parent === null) return { a: la, b: lb, c: lc, d: ld, x: l.x, y: l.y }
 
-  const mode = unity ? MODE_NORMAL : bone.transformMode
+  const mode = inheritMode(bone, options)
   const x = parent.a * l.x + parent.b * l.y + parent.x
   const y = parent.c * l.x + parent.d * l.y + parent.y
   // 只继承位置:自己的旋转 / 缩放 / 斜切直接就是世界值
   if (mode === MODE_ONLY_TRANSLATION) return { a: la, b: lb, c: lc, d: ld, x, y }
+  if (mode === MODE_NO_ROTATION_OR_REFLECTION) {
+    const m = stretchOf(parent)
+    return { a: m.a * la + m.b * lc, b: m.a * lb + m.b * ld, c: m.c * la + m.d * lc, d: m.c * lb + m.d * ld, x, y }
+  }
+  if (mode === MODE_NO_SCALE || mode === MODE_NO_SCALE_OR_REFLECTION) {
+    // 旋转已经在两根轴的朝向里了,这里只剩缩放和斜切
+    const axes = unscaledAxes(parent, l.rotation, mode === MODE_NO_SCALE)
+    const sa = Math.cos(DEG * shearX) * l.scaleX
+    const sb = Math.cos(DEG * (90 + shearY)) * l.scaleY
+    const sc = Math.sin(DEG * shearX) * l.scaleX
+    const sd = Math.sin(DEG * (90 + shearY)) * l.scaleY
+    return { a: axes.a * sa + axes.b * sc, b: axes.a * sb + axes.b * sd, c: axes.c * sa + axes.d * sc, d: axes.c * sb + axes.d * sd, x, y }
+  }
   return {
     a: parent.a * la + parent.b * lc,
     b: parent.a * lb + parent.b * ld,

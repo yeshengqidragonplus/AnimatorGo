@@ -201,7 +201,11 @@ function timelineOf(kind: Group, owner: number, keys: readonly BakedKey[], is38:
   return { kind, owner, frames, bezierCount: is38 ? -1 : 0 }
 }
 
-/** 一根骨骼的祖先链上有没有继承模式不是「默认 / 只继承位置」的 —— 求值器按默认继承近似,依赖它的约束算出来可能不对 */
+/**
+ * 一根骨骼的祖先链上有没有继承模式不是「默认 / 只继承位置」的。引擎的节点表达不了这三种继承,产物里这些骨骼按完整继承摆
+ * (导出器对它们报 approximated),所以烘焙也在那个「按完整继承摆出来的世界」里解约束(applyConstraints 的 plainInherit)——
+ * 依赖这种骨骼的约束,烘出来的姿势和 Spine 里的不一样
+ */
 function hasExoticAncestry(bones: readonly BoneRecord[], index: number): boolean {
   for (let i = index; i >= 0; i = bones[i]!.parent) if (bones[i]!.transformMode >= 2) return true
   return false
@@ -230,7 +234,7 @@ export function bakeConstraints(part: SkeletonPart, issues: IssueCollector, skin
     }
     const notes: string[] = []
     if (required) notes.push(`皮肤专属的约束,按初始皮肤 "${skin}" 烘的,换皮肤不会跟着变`)
-    if ([...bones, ...depends].some((b) => hasExoticAncestry(part.bones, b))) notes.push('它依赖的骨骼里有非默认继承模式的(按默认继承近似),烘出来的姿势可能不准')
+    if ([...bones, ...depends].some((b) => hasExoticAncestry(part.bones, b))) notes.push('它依赖的骨骼里有非默认继承模式的(引擎的节点只有完整继承,这些骨骼按完整继承摆,约束跟着它们在引擎里的位置解),烘出来的姿势和 Spine 里的不一样')
     issues.add('approximated', path, `${kind === 'ik' ? 'IK' : kind} 约束烘进了受约束骨骼的关键帧(${BAKE_FPS} fps),约束本身不带过去 —— 在引擎里改这几根骨骼要改烘出来的键`
       + (notes.length > 0 ? `;${notes.join(';')}` : ''))
   }
@@ -249,7 +253,8 @@ export function bakeConstraints(part: SkeletonPart, issues: IssueCollector, skin
   const setupBase = setupLocals(part.bones)
   const sampleAt = (animation: AnimationData | null, time: number): Sample => {
     const base = animation === null ? setupBase : localsAt(part, animation, time)
-    const applied = applyConstraints(part, base, animation, time, skin)
+    // plainInherit:在引擎里实际摆出来的那个世界里解(见 hasExoticAncestry);下面 consistent 里的 boneWorld 默认也是这么摆的
+    const applied = applyConstraints(part, base, animation, time, skin, { plainInherit: true })
     return { base, locals: applied.locals, world: applied.world }
   }
   const setupSample = sampleAt(null, 0)
