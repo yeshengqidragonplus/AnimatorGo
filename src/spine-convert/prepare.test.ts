@@ -222,7 +222,223 @@ describe.each(['3.8.99', '4.1.24'] as const)('约束烘成关键帧(%s)', (versi
     expect(run().issues).toEqual(['approximated:ik.reach'])
   })
 
-  it('约束的目标挂在「不继承旋转」的骨骼下面:求解器按 Spine 的规则算,烘焙跟着引擎里(按完整继承摆)的位置解 —— 两者不同,报出来', () => {
+})
+
+/**
+ * Spine 的骨骼可以只继承位置、不继承旋转、不继承缩放;引擎的节点只有完整继承。烘完之后这些骨骼是默认继承的普通骨骼
+ * (`poseAt` 默认 = 引擎里怎么播),世界矩阵要和 Spine 里真正的那个一样 —— `constrainedSetup` / `constrainedPoseAt` 默认按 Spine 的规则算五种继承,
+ * 那一套对照运行时的输出验过(constraints.oracle.test.ts / constraints.probe.test.ts)。
+ */
+describe.each(['3.8.99', '4.1.24'] as const)('非默认继承的骨骼烘成关键帧(%s)', (version) => {
+  const is38 = version === '3.8.99'
+  const angle = is38 ? 'angle' : 'value'
+  const degrees = (m: Affine) => (Math.atan2(m.c, m.a) * 180) / Math.PI
+  const named = (part: SkeletonPart, name: string) => part.bones.findIndex((b) => b.name === name)
+  /** 这条动画里某根骨骼有哪几种时间轴 */
+  const kindsOf = (part: SkeletonPart, animation: string, bone: string) =>
+    part.animations.find((a) => a.name === animation)!.timelines.filter((t) => t.owner === named(part, bone)).map((t) => t.kind).sort()
+
+  it('不继承旋转:身体转,盘子不跟着转 —— 只烘旋转,位移的时间轴(连同贝塞尔)原样留着;继承模式改成默认,报 approximated', () => {
+    const raw = skeleton(version, {
+      bones: [
+        { name: 'root' },
+        { name: 'body', parent: 'root' },
+        { name: 'plate', parent: 'body', x: 100, transform: 'noRotationOrReflection' },
+        { name: 'food', parent: 'plate', y: 20 },
+      ],
+      animations: {
+        turn: { bones: {
+          body: { rotate: [{ time: 0, [angle]: 0 }, { time: 1, [angle]: 90 }] },
+          plate: { translate: [{ time: 0, x: 0, y: 0, curve: is38 ? [0.25, 0, 0.75, 1] : [0.25, 0, 0.75, 30, 0.25, 0, 0.75, 0] }, { time: 1, x: 30, y: 0 }] },
+        } },
+        still: { bones: { body: { translate: [{ time: 0, x: 0, y: 0 }, { time: 1, x: 10, y: 0 }] } } },
+      },
+    })
+    const { baked, issues } = prepare(raw)
+    expect(issues).toEqual(['approximated:bone.plate'])
+    expect(baked.bones.every((b) => b.transformMode === 0)).toBe(true)
+    // 位置五种继承模式都一样(父矩阵 · 局部位置),位移的时间轴不动;父骨骼转了多少,旋转就往回烘多少
+    expect(kindsOf(baked, 'turn', 'plate')).toEqual(['rotate', 'translate'])
+    const translate = (part: SkeletonPart) => part.animations[0]!.timelines.find((t) => t.kind === 'translate' && t.owner === named(part, 'plate'))
+    expect(translate(baked)).toBe(translate(raw))
+    expect(localsAt(baked, baked.animations[0]!, 1)[named(baked, 'plate')]!.rotation).toBeCloseTo(-90, 4)
+    // 世界里盘子始终没转;挂在它下面的普通骨骼跟着它
+    for (const t of [0, 0.5, 1]) expect(degrees(poseAt(baked, baked.animations[0]!, t)[named(baked, 'plate')]!)).toBeCloseTo(0, 4)
+    expect(worstGap(raw, baked)).toBeLessThan(0.01)
+    expect(worstGap(raw, baked, true)).toBeLessThan(0.01)
+    // 烘出了动作的通道每条动画都写:still 里身体没转,盘子的旋转照样有一条停在 setup 上的时间轴
+    expect(kindsOf(baked, 'still', 'plate')).toEqual(['rotate'])
+  })
+
+  it('只继承位置:父骨骼又转又放大,它自己的朝向和大小不变 —— 旋转和缩放往回烘', () => {
+    const raw = skeleton(version, {
+      bones: [
+        { name: 'root' },
+        { name: 'hand', parent: 'root', rotation: 30, scaleX: 2, scaleY: 2 },
+        { name: 'badge', parent: 'hand', x: 40, rotation: 10, transform: 'onlyTranslation' },
+      ],
+      animations: { wave: { bones: { hand: {
+        rotate: [{ time: 0, [angle]: 0 }, { time: 1, [angle]: 120 }],
+        scale: [{ time: 0, x: 1, y: 1 }, { time: 1, x: 1.5, y: 1.5 }],
+      } } } },
+    })
+    const { baked, issues } = prepare(raw)
+    expect(issues).toEqual(['approximated:bone.badge'])
+    const badge = baked.bones[2]!
+    expect(badge.transformMode).toBe(0)
+    // setup:手转了 30°、放大 2 倍,徽章要往回转 20°(10 − 30)、缩到 0.5
+    expect(badge.rotation).toBeCloseTo(-20, 4)
+    expect(badge.scaleX).toBeCloseTo(0.5, 6)
+    expect(badge.scaleY).toBeCloseTo(0.5, 6)
+    expect(kindsOf(baked, 'wave', 'badge')).toEqual(['rotate', 'scale'])
+    // 世界里:朝向一直是自己的 10°,大小一直是 1
+    for (const t of [0, 0.5, 1]) {
+      const m = poseAt(baked, baked.animations[0]!, t)[2]!
+      expect(degrees(m)).toBeCloseTo(10, 4)
+      expect(Math.hypot(m.a, m.c)).toBeCloseTo(1, 3)
+    }
+    // 缩放的键按 1e-4 抽稀,父骨骼放大了 3 倍:折成 100 像素长是 0.03 像素
+    expect(worstGap(raw, baked)).toBeLessThan(0.05)
+  })
+
+  it.each(['noScale', 'noScaleOrReflection'] as const)('不继承缩放(%s):父骨骼放大、翻面,它跟着转但大小不变', (mode) => {
+    const raw = skeleton(version, {
+      bones: [
+        { name: 'root' },
+        { name: 'balloon', parent: 'root', rotation: 20 },
+        { name: 'label', parent: 'balloon', x: 30, rotation: 15, transform: mode },
+        { name: 'flipped', parent: 'root', scaleX: -1.5, scaleY: 1.5 },
+        { name: 'tag', parent: 'flipped', x: 30, rotation: 15, transform: mode },
+      ],
+      animations: { grow: { bones: { balloon: {
+        rotate: [{ time: 0, [angle]: 0 }, { time: 1, [angle]: 60 }],
+        scale: [{ time: 0, x: 1, y: 1 }, { time: 1, x: 3, y: 3 }],
+      } } } },
+    })
+    const { baked, issues } = prepare(raw)
+    expect(issues.sort()).toEqual(['approximated:bone.label', 'approximated:bone.tag'])
+    expect(baked.bones.every((b) => b.transformMode === 0)).toBe(true)
+    // 气球放大到 3 倍:标签的局部缩放烘成 1/3,旋转没变(跟着父骨骼转)
+    expect(kindsOf(baked, 'grow', 'label')).toEqual(['scale'])
+    const label = poseAt(baked, baked.animations[0]!, 1)[2]!
+    expect(Math.hypot(label.a, label.c)).toBeCloseTo(1, 5)
+    expect(degrees(label)).toBeCloseTo(20 + 60 + 15, 4)
+    // 父骨骼带镜像:noScale 的 y 轴跟着翻过去,noScaleOrReflection 不翻
+    const tag = setupPose(baked)[4]!
+    expect(Math.sign(tag.a * tag.d - tag.b * tag.c)).toBe(mode === 'noScale' ? -1 : 1)
+    expect(worstGap(raw, baked)).toBeLessThan(0.01)
+  })
+
+  it('阶梯:父骨骼是跳着转的,烘出来的键也是跳的', () => {
+    const raw = skeleton(version, {
+      bones: [{ name: 'root' }, { name: 'body', parent: 'root' }, { name: 'plate', parent: 'body', x: 100, transform: 'noRotationOrReflection' }],
+      animations: { snap: { bones: { body: { rotate: [{ time: 0, [angle]: 0, curve: 'stepped' }, { time: 0.5, [angle]: 90, curve: 'stepped' }, { time: 1, [angle]: 45 }] } } } },
+    })
+    const { baked } = prepare(raw)
+    const rotate = baked.animations[0]!.timelines.find((t) => t.kind === 'rotate' && t.owner === 2)!
+    expect(rotate.frames.filter((f) => f['curve'] === 'stepped').length).toBe(2)
+    expect(worstGap(raw, baked)).toBeLessThan(0.01)
+    expect(worstGap(raw, baked, true)).toBeLessThan(0.01)
+  })
+
+  it('时间上折返的贝塞尔(时间控制点出了这一段):父骨骼到段尾是跳过去的,烘出来的键也跟着跳,跳之前那一帧不歪', () => {
+    const raw = skeleton(version, {
+      bones: [{ name: 'root' }, { name: 'body', parent: 'root' }, { name: 'plate', parent: 'body', x: 100, transform: 'noRotationOrReflection' }],
+      // 时间控制点出到段外 4 倍:求值取第一个交点,到 1 秒之前只转了两三度,1 秒整跳到 90°
+      animations: { jerk: { bones: { body: { rotate: [{ time: 0, [angle]: 0, curve: is38 ? [4, 0, 0.67, 1] : [4, 0, 0.67, 90] }, { time: 1, [angle]: 90 }, { time: 2, [angle]: 90 }] } } } },
+    })
+    const body = (t: number) => localsAt(raw, raw.animations[0]!, t)[1]!.rotation
+    expect(body(1 - 1e-4)).toBeLessThan(5)
+    expect(body(1)).toBeCloseTo(90, 6)
+    const { baked } = prepare(raw)
+    const rotate = baked.animations[0]!.timelines.find((t) => t.kind === 'rotate' && t.owner === 2)!
+    expect(rotate.frames.filter((f) => f['curve'] === 'stepped').length).toBe(1)
+    expect(worstGap(raw, baked)).toBeLessThan(0.01)
+    // 两帧之间(含跳之前的最后半帧):不前后各采的话,这半帧盘子歪 40 多度
+    expect(worstGap(raw, baked, true)).toBeLessThan(0.5)
+  })
+
+  it('改挂的骨骼自己翻面(scaleX 的动画过零):写法跟着它的符号走,两帧之间不会插出一个压扁的姿势', () => {
+    const raw = skeleton(version, {
+      bones: [
+        { name: 'root' },
+        { name: 'squash', parent: 'root', scaleX: 2, rotation: 30 },
+        { name: 'card', parent: 'squash', x: 10, transform: 'onlyTranslation' },
+      ],
+      animations: { flip: { bones: {
+        squash: { rotate: [{ time: 0, [angle]: 0 }, { time: 0.5, [angle]: 40 }] },
+        card: { scale: [{ time: 0, x: -1, y: 1 }, { time: 0.5, x: 1, y: 1 }] },
+      } } },
+    })
+    const { baked, issues } = prepare(raw)
+    expect(issues.sort()).toEqual(['approximated:bone.card', 'info:bone.card'])
+    expect(baked.bones[baked.bones[2]!.parent]!.name).toBe('root')
+    expect(worstGap(raw, baked)).toBeLessThan(0.01)
+    // 牌翻到一半是一条竖线(x 方向压没了、y 方向还是 1);拆矩阵的写法一正一反的话,过零的那两帧之间 y 方向也跟着压没
+    expect(worstGap(raw, baked, true)).toBeLessThan(0.5)
+  })
+
+  it('改挂:父骨骼缩放不等比、自己又不跟着它转,留在它下面要靠斜切 —— 改挂到缩放均匀的祖先下面,不带斜切', () => {
+    const raw = skeleton(version, {
+      bones: [
+        { name: 'root' },
+        { name: 'squash', parent: 'root', scaleX: 2 },
+        { name: 'badge', parent: 'squash', x: 10, rotation: 25, transform: 'onlyTranslation' },
+        { name: 'pin', parent: 'badge', x: 20 },
+      ],
+      animations: { spin: { bones: { squash: { rotate: [{ time: 0, [angle]: 0 }, { time: 1, [angle]: 80 }] } } } },
+    })
+    const { baked, issues } = prepare(raw)
+    expect(issues.sort()).toEqual(['approximated:bone.badge', 'info:bone.badge'])
+    const badge = baked.bones[2]!
+    expect(baked.bones[badge.parent]!.name).toBe('root')
+    expect(badge.transformMode).toBe(0)
+    expect(badge.shearX).toBe(0)
+    expect(badge.shearY).toBe(0)
+    expect(baked.animations[0]!.timelines.some((t) => t.kind.startsWith('shear'))).toBe(false)
+    // 改挂之后相对 root:朝向和大小就是它自己的(一直不变),只有位置跟着原来的父骨骼走
+    expect(kindsOf(baked, 'spin', 'badge')).toEqual(['translate'])
+    expect(badge.rotation).toBeCloseTo(25, 4)
+    expect(badge.x).toBeCloseTo(20, 4)
+    expect(worstGap(raw, baked)).toBeLessThan(0.01)
+    expect(worstGap(raw, baked, true)).toBeLessThan(0.05)
+  })
+
+  it('继承模式没起作用的(父骨骼那一链没转也没缩放):只把继承模式改成默认,一个键都不多写,报 info', () => {
+    const raw = skeleton(version, {
+      bones: [{ name: 'root' }, { name: 'body', parent: 'root' }, { name: 'plate', parent: 'body', x: 100, rotation: 30, transform: 'noRotationOrReflection' }],
+      animations: { slide: { bones: { body: { translate: [{ time: 0, x: 0, y: 0 }, { time: 1, x: 50, y: 0 }] } } } },
+    })
+    const { baked, issues } = prepare(raw)
+    expect(issues).toEqual(['info:bone.plate'])
+    expect(baked.bones[2]).toEqual({ ...raw.bones[2]!, transformMode: 0 })
+    expect(baked.animations[0]!.timelines).toEqual(raw.animations[0]!.timelines)
+    expect(worstGap(raw, baked)).toBeLessThan(1e-9)
+    // 再做一遍是空操作
+    expect(prepare(baked).baked).toBe(baked)
+  })
+
+  it('皮肤专属、初始皮肤里没有的骨骼:运行时不更新它,没有姿势可烘 —— 原样留着(导出器按完整继承摆、报 approximated)', () => {
+    const raw = skeleton(version, {
+      bones: [{ name: 'root' }, { name: 'body', parent: 'root', rotation: 90 }, { name: 'plate', parent: 'body', x: 100, transform: 'noRotationOrReflection', skin: true }],
+      skins: [{ name: 'default', attachments: {} }, { name: 'bare', attachments: {} }, { name: 'serving', bones: ['plate'], attachments: {} }],
+      animations: {},
+    })
+    const run = (skin: string) => {
+      const issues = new IssueCollector()
+      const baked = prepareForEngine(raw, issues, { skin })
+      return { baked, issues: issues.all.map((i) => `${i.level}:${i.path}`) }
+    }
+    const off = run('bare')
+    expect(off.baked).toBe(raw)
+    expect(off.issues).toEqual([])
+    const on = run('serving')
+    expect(on.issues).toEqual(['approximated:bone.plate'])
+    expect(on.baked.bones[2]!.transformMode).toBe(0)
+    expect(on.baked.bones[2]!.rotation).toBeCloseTo(-90, 4)
+  })
+
+  it('约束的目标挂在「不继承旋转」的骨骼下面:盘子和伸向它的胳膊都和 Spine 里一样', () => {
     const raw = skeleton(version, {
       bones: [
         { name: 'root' },
@@ -233,25 +449,51 @@ describe.each(['3.8.99', '4.1.24'] as const)('约束烘成关键帧(%s)', (versi
         { name: 'arm', parent: 'root', length: 80 },
       ],
       ik: [{ name: 'hold', bones: ['arm'], target: 'handle' }],
-      animations: {},
+      animations: { lean: { bones: { body: { rotate: [{ time: 0, [angle]: 0 }, { time: 1, [angle]: -60 }] } } } },
     })
-    const degrees = (m: Affine) => (Math.atan2(m.c, m.a) * 180) / Math.PI
     // Spine:盘子在 (0, 100)、没转,把手在 (50, 100),胳膊指向它
     const spine = constrainedSetup(raw)
     expect(spine[3]!.x).toBeCloseTo(50, 6)
     expect(spine[3]!.y).toBeCloseTo(100, 6)
-    expect(degrees(spine[4]!)).toBeCloseTo((Math.atan2(100, 50) * 180) / Math.PI, 6)
 
-    // 引擎里盘子跟着身体转了 90°,把手在 (0, 150):烘出来的胳膊指着那儿(和产物里的盘子对得上,和 Spine 不一样)
-    const issues = new IssueCollector()
-    const baked = prepareForEngine(raw, issues)
+    const { baked, issues } = prepare(raw)
+    expect(issues.sort()).toEqual(['approximated:bone.plate', 'approximated:ik.hold'])
+    expect(baked.ik.length).toBe(0)
+    expect(baked.bones.every((b) => b.transformMode === 0)).toBe(true)
     const engine = setupPose(baked)
-    expect(engine[3]!.x).toBeCloseTo(0, 6)
-    expect(engine[3]!.y).toBeCloseTo(150, 6)
-    expect(degrees(engine[4]!)).toBeCloseTo(90, 4)
-    constrainedSetup(raw, undefined, { plainInherit: true }).forEach((m, i) => expect(gap(m, engine[i]!), raw.bones[i]!.name).toBeLessThan(1e-6))
-    const report = issues.all.find((i) => i.path === 'ik.hold')!
-    expect(report.level).toBe('approximated')
-    expect(report.message).toContain('非默认继承')
+    expect(degrees(engine[2]!)).toBeCloseTo(0, 4)
+    expect(engine[3]!.x).toBeCloseTo(50, 4)
+    expect(engine[3]!.y).toBeCloseTo(100, 4)
+    expect(degrees(engine[4]!)).toBeCloseTo((Math.atan2(100, 50) * 180) / Math.PI, 4)
+    expect(worstGap(raw, baked)).toBeLessThan(0.01)
+    expect(worstGap(raw, baked, true)).toBeLessThan(0.5)
+  })
+
+  it('约束直接作用在非默认继承的骨骼上:IK 转一根「不继承旋转」的骨骼,父骨骼还在转 —— 烘完和 Spine 一致', () => {
+    const raw = skeleton(version, {
+      bones: [
+        { name: 'root' },
+        { name: 'body', parent: 'root', rotation: 40 },
+        { name: 'pointer', parent: 'body', x: 60, length: 50, transform: 'noRotationOrReflection' },
+        { name: 'tip', parent: 'pointer', x: 50 },
+        { name: 'target', parent: 'root', x: 120, y: 80 },
+      ],
+      ik: [{ name: 'aim', bones: ['pointer'], target: 'target' }],
+      animations: { sway: { bones: {
+        body: { rotate: [{ time: 0, [angle]: 0 }, { time: 1, [angle]: 70 }] },
+        target: { translate: [{ time: 0, x: 0, y: 0 }, { time: 1, x: -150, y: 40 }] },
+      } } },
+    })
+    const { baked, issues } = prepare(raw)
+    expect(issues.sort()).toEqual(['approximated:bone.pointer', 'approximated:ik.aim'])
+    expect(baked.bones.every((b) => b.transformMode === 0)).toBe(true)
+    expect(worstGap(raw, baked)).toBeLessThan(0.01)
+    // 骨骼的 x 轴始终指着目标
+    for (const t of [0, 0.5, 1]) {
+      const pose = poseAt(baked, baked.animations[0]!, t)
+      const pointer = pose[2]!
+      const target = pose[4]!
+      expect(degrees(pointer)).toBeCloseTo((Math.atan2(target.y - pointer.y, target.x - pointer.x) * 180) / Math.PI, 2)
+    }
   })
 })

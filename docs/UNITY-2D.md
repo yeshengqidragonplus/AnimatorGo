@@ -439,8 +439,9 @@ Unity 自带的 sprite 材质按直通 alpha 混合,拿 PMA 图喂它等于 rgb 
   (`shape0` → 2081338680),与 `.anim` 里 `m_ClipBindingConstant` 的哈希是同一个函数
 - **`m_BindPose`**:每个骨骼槽位一个 4×4(e00..e33 行主序),= 骨骼在绑定时刻**世界矩阵的逆**。
   ⚠️ **同一根骨骼可以占多个槽位、各带一个 bindpose**(m_Bones 里重复出现,实测 BakeMesh 误差 0),见 11.6。
-  这里的世界矩阵按 Unity 的 TRS 层级算(忽略 Spine 的 shear 与非默认继承),因为 prefab
-  里的骨骼节点就是那么摆的;顶点位置本身按 Spine 的真实 setup 算。两者在 shear = 0 时相同
+  这里的世界矩阵按 Unity 的 TRS 层级算(忽略 Spine 的 shear;非默认继承的骨骼前处理里已经烘成默认继承了,
+  见 [CONSTRAINTS.md](CONSTRAINTS.md) 第 3 节末尾),因为 prefab 里的骨骼节点就是那么摆的;顶点位置本身按 Spine 的真实 setup 算。
+  两者在 shear = 0 时相同
 - `m_BoneNameHashes` 可以为空,`m_RootBoneNameHash: 0`。`m_BonesAABB` 每根骨骼一个,
   取它影响的顶点(含所有形变目标增量)在骨骼空间的包围盒;`m_LocalAABB` 也含增量
 - `.asset.meta` 是 `NativeFormatImporter`,`mainObjectFileID: 4300000`

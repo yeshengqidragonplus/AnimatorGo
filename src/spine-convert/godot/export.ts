@@ -522,8 +522,11 @@ export function exportToGodot(
     // 长度照 Spine 的写,不让 Godot 自己推(自动推算要求有子骨骼,否则满屏警告)
     props.push(['rest', G.transform2d(toMatrix(l))], ['auto_calculate_length_and_angle', false], ['length', G.float(Math.max(bone.length, 1))], ['bone_angle', G.float(0)])
     nodes.push({ name, type: 'Bone2D', parent, properties: props })
+    // 非默认继承的骨骼前处理里已经烘成关键帧、改成默认继承了(prepare.ts);还带着继承模式的只剩初始皮肤下没启用的皮肤专属骨骼
     if (bone.transformMode !== 0) {
-      issues.add('approximated', `bone.${bone.name}`, 'Godot 的节点只有完整继承,Spine 的非默认继承模式(不继承旋转/缩放等)无法表达,按完整继承处理')
+      issues.add('approximated', `bone.${bone.name}`,
+        '皮肤专属的骨骼,初始皮肤下没启用,它的非默认继承(不继承旋转 / 缩放等)没有烘成关键帧 —— Godot 的节点只有完整继承,按完整继承摆;'
+          + '换到带它的皮肤时朝向 / 缩放和 Spine 里不一样(用 --skin 指定那套皮肤导出就会烘)')
     }
   })
   /** 用来实测绑定误差的姿势:setup + 每条动画按 SAMPLE_FPS 逐帧(含关键帧时刻),Godot 坐标的骨骼世界矩阵。用到才算 */

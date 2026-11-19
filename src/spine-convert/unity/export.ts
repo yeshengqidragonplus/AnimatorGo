@@ -464,12 +464,14 @@ export function exportToUnity(
   const skinnedByKey = new Map<string, SkinnedGeometry[]>()
   const meshGuidOf = (spriteName: string) => unityGuid(`${name}/mesh/${spriteName}`)
 
+  // 非默认继承的骨骼前处理里已经烘成关键帧、改成默认继承了(prepare.ts);还带着继承模式的只剩初始皮肤下没启用的皮肤专属骨骼
   for (const bone of part.bones) {
     if (bone.transformMode !== 0) {
       issues.add(
         'approximated',
         `bone.${bone.name}`,
-        `Spine 的 transformMode=${bone.transformMode}(非默认继承)在 Unity 的 Transform 里没有对应物,已按普通继承处理`,
+        `皮肤专属的骨骼,初始皮肤下没启用,它的非默认继承(Spine 的 transformMode=${bone.transformMode})没有烘成关键帧 —— Unity 的 Transform 只有完整继承,按完整继承摆;`
+          + '换到带它的皮肤时朝向 / 缩放和 Spine 里不一样(用 --skin 指定那套皮肤导出就会烘)',
       )
     }
   }

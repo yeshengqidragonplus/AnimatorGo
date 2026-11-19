@@ -2,31 +2,44 @@ import type { BoneRecord, SkeletonPart } from '../spine-format/binary/readSkelet
 import type { AnimationData, Timeline } from '../spine-format/binary/readAnimations.ts'
 import { activeUnder, applyConstraints, decompose, unsupportedPaths } from '../spine-eval/constraints.ts'
 import { boneWorld, invert, localsAt, multiply, rotationStep38, setupLocals, type Affine, type BoneLocal } from '../spine-eval/pose.ts'
+import { isFolded } from './skel/sharedCurve.ts'
 import type { IssueCollector } from './types.ts'
 
 /**
- * 导出到引擎之前对骨架做的两件事 —— 三个引擎(Unity / Godot / Cocos)的节点只会「父子层级 + 关键帧直接插值」,
- * Spine 有两样东西它们表达不了,在这里折成它们认的形式,后面的写出器照常工作:
+ * 导出到引擎之前对骨架做的三件事 —— 三个引擎(Unity / Godot / Cocos)的节点只会「父子层级(完整继承)+ 关键帧直接插值」,
+ * Spine 有三样东西它们表达不了,在这里折成它们认的形式,后面的写出器照常工作:
  *
  * 1. **3.8 的旋转走最短路径**(`unwrapRotations`):相邻两个旋转关键帧差到 180° 以上时 Spine 3.8 折回来走近路,
  *    引擎是写多少转多少。把关键帧的值改写成连续的角度(每一步都在 ±180° 以内),两边就一样了。4.x 本来就不折,不动。
  * 2. **约束**(`bakeConstraints`):IK / transform / path 约束在三个引擎里都没有行为一致的对应物。用自己的求解器
  *    (spine-eval/constraints.ts,逐根骨骼对照过 Spine 运行时的输出)算出受约束骨骼每一刻的局部值,按 30 fps 烘成关键帧,
  *    约束本身从骨架里拿掉。setup 姿势也按约束作用之后的摆。
+ * 3. **非默认继承的骨骼**(同一个 `bakeConstraints`):Spine 的骨骼可以只继承位置、不继承旋转、不继承缩放(`transformMode` 1 ~ 4),
+ *    引擎的节点只有完整继承。这些骨骼的世界矩阵按 Spine 的规则算(求解器默认就是),局部值相对父骨骼反解、烘成关键帧,
+ *    写出去的继承模式改成默认 —— 和约束是一套机器、一次采样,所以依赖这种骨骼的约束(目标 / 受约束的骨骼挂在它们下面、
+ *    约束直接作用在它们身上)也跟着对了。没有约束的骨架也走这条路。
  *
- * 烘的范围:只动「约束真的改了它」的骨骼、只动被改的那一组通道(旋转 / 位移 / 缩放 / 斜切),别的时间轴原样留着 ——
- * 一条 IK 只转骨骼,位移和缩放的关键帧(连同贝塞尔)不受影响。皮肤专属的约束按初始皮肤烘一份,换皮肤不会跟着变。
+ * 烘的范围:只动「约束 / 继承模式真的改了它」的骨骼、只动被改的那一组通道(旋转 / 位移 / 缩放 / 斜切),别的时间轴原样留着 ——
+ * 一条 IK 只转骨骼,位移和缩放的关键帧(连同贝塞尔)不受影响;不继承旋转的骨骼位置照旧跟着父骨骼(五种继承模式的位置都一样),
+ * 它的位移时间轴不动。皮肤专属的约束 / 骨骼按初始皮肤烘一份,换皮肤不会跟着变。
  *
  * ⚠️ **改挂**:path 约束和世界空间的 transform 约束转的是骨骼的世界矩阵。父骨骼缩放不均匀时,转完的矩阵折回父骨骼的坐标系
  * 就带斜切(wave:父骨骼 2.12 × 1,骨骼沿路径弯起来以后斜切到几十度)—— Unity / Cocos 的节点没有斜切,丢掉的话网格差 300 多像素。
  * 这种骨骼往上找一个祖先,相对它不带斜切,就改挂到它下面:世界姿势不变,局部值是纯的位移 / 旋转 / 缩放。找不到就留着斜切
- * (Godot 有 skew 能表达;Unity / Cocos 的导出器照常报斜切丢了)。
+ * (Godot 有 skew 能表达;Unity / Cocos 的导出器照常报斜切丢了)。非默认继承的骨骼同理(父骨骼不等比、自己又不跟着转)。
  */
 
 export const BAKE_FPS = 30
 
-/** 约束带出来的斜切不到这个角度(度)当它没有:1000 像素远的地方差 0.17 像素 */
+/** 改挂时「相对这个祖先不带斜切」的门槛(度):1000 像素远的地方差 0.17 像素 */
 const SHEAR_EPS = 0.01
+/**
+ * 约束 / 继承模式带出来的斜切不到这个角度(度)当它没有 —— 不为它烘斜切的键、也不为它改挂:100 像素远的地方差 0.09 像素。
+ * 比 SHEAR_EPS 宽:不继承旋转的骨骼挂在略微不等比的父骨骼链下面(呼吸时身体 1 × 0.998 这种),烘出来带百分之几度的斜切
+ * (waiter 的两个盘子 0.04°),照写的话每条动画多一条斜切时间轴,Unity / Cocos 的导出器再逐条报「斜切丢了」。
+ * 4.x 全盘非默认继承的骨骼烘出来的斜切要么不到 0.05°、要么在 0.3° 以上(3.8 有 3 根落在中间,照烘)
+ */
+const SHEAR_CHANGED = 0.05
 
 /** 初始皮肤:指定了就用指定的;默认皮肤里有东西(或者根本没有具名皮肤)用默认皮肤,不然用第一套具名皮肤 —— 和三个导出器同一条规则 */
 export function initialSkinName(part: SkeletonPart, wanted: string | undefined): string | undefined {
@@ -134,11 +147,15 @@ const JUST_BEFORE = 1e-5
 const PRE_JUMP = 1e-3
 
 /**
- * 值可能在这些时刻跳变:阶梯键的下一个键、时间轴的第一个键(之前是 setup 的值)、换图(path 约束的路径跟着换)。
- * 逐帧式的阶梯动画不少(joker_1 的 walk:705 个键里 465 个是阶梯的,一拍一个姿势)—— 这些时刻前后各采一次,烘出来的键才能照样跳,
- * 不然每次跳变被抹成一帧的过渡,同一条动画里没受约束的骨骼是跳的、受约束的在补间
+ * 值可能在这些时刻跳变:阶梯键的下一个键、时间轴的第一个键(之前是 setup 的值)、换图(path 约束的路径跟着换)、
+ * 在时间上折返的贝塞尔的下一个键。逐帧式的阶梯动画不少(joker_1 的 walk:705 个键里 465 个是阶梯的,一拍一个姿势)——
+ * 这些时刻前后各采一次,烘出来的键才能照样跳,不然每次跳变被抹成一帧的过渡,同一条动画里没受约束的骨骼是跳的、受约束的在补间。
+ *
+ * 折返的贝塞尔(时间控制点出了这一段、出到时间不再单调,见 sharedCurve.ts 的 isFolded):求值取的是曲线和这一刻的第一个交点,
+ * 到段尾并没有走到下一个键的值,下一个键上是跳过去的 —— 和阶梯一样要前后各采一次(young_women 的 work_2_angry:arm_R3 的一段旋转
+ * 时间控制点出到段外 4 倍,段尾一下跳 30°;挂在它下面、不继承旋转的杯子不这么采的话跳之前那一帧歪 22°)
  */
-function jumpTimes(animation: AnimationData): Set<number> {
+function jumpTimes(animation: AnimationData, is38: boolean): Set<number> {
   const out = new Set<number>()
   for (const t of animation.timelines) {
     const frames = framesOf(t)
@@ -148,10 +165,20 @@ function jumpTimes(animation: AnimationData): Set<number> {
       for (const f of frames) out.add(Number(f['time'] ?? 0))
       continue
     }
-    for (let i = 0; i + 1 < frames.length; i++) if (frames[i]!['curve'] === 'stepped') out.add(Number(frames[i + 1]!['time'] ?? 0))
+    for (let i = 0; i + 1 < frames.length; i++) {
+      const next = Number(frames[i + 1]!['time'] ?? 0)
+      if (frames[i]!['curve'] === 'stepped' || folded(frames[i]!, next, is38)) out.add(next)
+    }
   }
   out.delete(0)
   return out
+}
+
+/** 这个键到下一个键(时刻 next)的贝塞尔在时间上是不是折返的(3.8 的控制点是归一化的,4.x 是绝对时间) */
+function folded(frame: Record<string, unknown>, next: number, is38: boolean): boolean {
+  if (frame['curve'] !== 'bezier') return false
+  const from = Number(frame['time'] ?? 0)
+  return ((frame['beziers'] as number[][] | undefined) ?? []).some((b) => (is38 ? isFolded(0, 1, b[0]!, b[2]!) : isFolded(from, next, b[0]!, b[2]!)))
 }
 
 /** 哪几组通道被约束改了(和没有约束时的局部值比) */
@@ -163,7 +190,7 @@ function changedGroups(applied: BoneLocal, base: BoneLocal): Group[] {
   if (Math.abs(turn) > 1e-4) out.push('rotate')
   if (!near(applied.x, base.x, 1e-4) || !near(applied.y, base.y, 1e-4)) out.push('translate')
   if (!near(applied.scaleX, base.scaleX, 1e-6) || !near(applied.scaleY, base.scaleY, 1e-6)) out.push('scale')
-  if (!near(applied.shearX, base.shearX, SHEAR_EPS) || !near(applied.shearY, base.shearY, SHEAR_EPS)) out.push('shear')
+  if (!near(applied.shearX, base.shearX, SHEAR_CHANGED) || !near(applied.shearY, base.shearY, SHEAR_CHANGED)) out.push('shear')
   return out
 }
 
@@ -201,28 +228,28 @@ function timelineOf(kind: Group, owner: number, keys: readonly BakedKey[], is38:
   return { kind, owner, frames, bezierCount: is38 ? -1 : 0 }
 }
 
-/**
- * 一根骨骼的祖先链上有没有继承模式不是「默认 / 只继承位置」的。引擎的节点表达不了这三种继承,产物里这些骨骼按完整继承摆
- * (导出器对它们报 approximated),所以烘焙也在那个「按完整继承摆出来的世界」里解约束(applyConstraints 的 plainInherit)——
- * 依赖这种骨骼的约束,烘出来的姿势和 Spine 里的不一样
- */
-function hasExoticAncestry(bones: readonly BoneRecord[], index: number): boolean {
-  for (let i = index; i >= 0; i = bones[i]!.parent) if (bones[i]!.transformMode >= 2) return true
-  return false
-}
+/** 继承模式(BoneRecord.transformMode)在报告里怎么叫 */
+const INHERIT_NAMES = ['默认', '只继承位置', '不继承旋转 / 镜像', '不继承缩放', '不继承缩放 / 镜像']
 
 /**
- * 把约束烘进受约束骨骼的 setup 值和关键帧,返回不带约束的骨架。`skin` 是初始皮肤:皮肤专属的骨骼 / 约束按它决定用不用,
- * path 约束的路径也从它(和默认皮肤)里找。
+ * 把约束和非默认继承的骨骼烘进骨骼的 setup 值和关键帧,返回不带约束、(初始皮肤下启用的)骨骼全是默认继承的骨架。
+ * `skin` 是初始皮肤:皮肤专属的骨骼 / 约束按它决定用不用,path 约束的路径也从它(和默认皮肤)里找。
  */
 export function bakeConstraints(part: SkeletonPart, issues: IssueCollector, skin: string | undefined): SkeletonPart {
-  if (part.ik.length + part.transform.length + part.path.length === 0) return part
-  const is38 = part.header.major === '3.8'
   const active = activeUnder(part, skin)
+  // 非默认继承、初始皮肤下启用的骨骼。根骨骼没有父骨骼,继承模式不起作用,只把标记清掉;没启用的(皮肤专属、初始皮肤里没有)
+  // 运行时不更新它,没有姿势可烘,原样留着(导出器按完整继承摆、报 approximated)
+  const inherit = new Set<number>()
+  part.bones.forEach((b, i) => { if (b.transformMode !== 0 && b.parent >= 0 && active.bones[i] === true) inherit.add(i) })
+  const rootMode = (b: BoneRecord): boolean => b.transformMode !== 0 && b.parent < 0
+  if (part.ik.length + part.transform.length + part.path.length === 0 && inherit.size === 0) {
+    return part.bones.some(rootMode) ? { ...part, bones: part.bones.map((b) => (rootMode(b) ? { ...b, transformMode: 0 } : b)) } : part
+  }
+  const is38 = part.header.major === '3.8'
   const unsupported = new Set(unsupportedPaths(part))
 
   // ── 报告:每个约束一条 ──
-  const report = (kind: 'ik' | 'transform' | 'path', index: number, name: string, required: boolean, bones: readonly number[], depends: readonly number[]) => {
+  const report = (kind: 'ik' | 'transform' | 'path', index: number, name: string, required: boolean) => {
     const path = `${kind}.${name}`
     if (active[kind][index] !== true) {
       issues.add('info', path, `皮肤专属的约束,初始皮肤${skin === undefined ? '' : ` "${skin}" `}下不生效,没有烘`)
@@ -234,33 +261,36 @@ export function bakeConstraints(part: SkeletonPart, issues: IssueCollector, skin
     }
     const notes: string[] = []
     if (required) notes.push(`皮肤专属的约束,按初始皮肤 "${skin}" 烘的,换皮肤不会跟着变`)
-    if ([...bones, ...depends].some((b) => hasExoticAncestry(part.bones, b))) notes.push('它依赖的骨骼里有非默认继承模式的(引擎的节点只有完整继承,这些骨骼按完整继承摆,约束跟着它们在引擎里的位置解),烘出来的姿势和 Spine 里的不一样')
+    // 求解器唯一没对上运行时的情形(合成探针;真实骨架里没有),见 docs/CONSTRAINTS.md 第 6 节
+    if (kind === 'ik' && part.ik[index]!.bones.length === 2 && part.bones[part.ik[index]!.bones[0]!]!.transformMode !== 0) {
+      notes.push('两根骨骼的 IK、上面那根不是默认继承:它的父骨骼带不等比缩放 / 镜像 / 斜切时求解和 Spine 运行时不一样,烘出来的姿势可能和 Spine 里不同')
+    }
     issues.add('approximated', path, `${kind === 'ik' ? 'IK' : kind} 约束烘进了受约束骨骼的关键帧(${BAKE_FPS} fps),约束本身不带过去 —— 在引擎里改这几根骨骼要改烘出来的键`
       + (notes.length > 0 ? `;${notes.join(';')}` : ''))
   }
-  part.ik.forEach((c, i) => report('ik', i, c.name, c.skinRequired, c.bones, [c.target]))
-  part.transform.forEach((c, i) => report('transform', i, c.name, c.skinRequired, c.bones, [c.target]))
-  part.path.forEach((c, i) => report('path', i, c.name, c.skinRequired, c.bones, [part.slots[c.target]!.bone]))
+  part.ik.forEach((c, i) => report('ik', i, c.name, c.skinRequired))
+  part.transform.forEach((c, i) => report('transform', i, c.name, c.skinRequired))
+  part.path.forEach((c, i) => report('path', i, c.name, c.skinRequired))
 
-  // 可能被约束改到的骨骼(生效的约束的 bones);实际改没改、改了哪组通道逐条动画看
-  const candidates = new Set<number>()
+  // 可能要烘的骨骼:非默认继承的,加上生效的约束的 bones;实际改没改、改了哪组通道逐条动画看
+  const candidates = new Set<number>(inherit)
   part.ik.forEach((c, i) => { if (active.ik[i] === true) for (const b of c.bones) candidates.add(b) })
   part.transform.forEach((c, i) => { if (active.transform[i] === true) for (const b of c.bones) candidates.add(b) })
   part.path.forEach((c, i) => { if (active.path[i] === true && !unsupported.has(c)) for (const b of c.bones) candidates.add(b) })
 
   // ── 采样:setup 和每条动画的每个烘焙时刻,约束作用前后的局部值和作用后的世界矩阵 ──
+  // 世界矩阵是 Spine 里真正的那个:五种继承模式都按 Spine 的规则算(求解器默认),和运行时逐根骨骼对过
   interface Sample { readonly base: readonly BoneLocal[]; readonly locals: readonly BoneLocal[]; readonly world: readonly Affine[] }
   const setupBase = setupLocals(part.bones)
   const sampleAt = (animation: AnimationData | null, time: number): Sample => {
     const base = animation === null ? setupBase : localsAt(part, animation, time)
-    // plainInherit:在引擎里实际摆出来的那个世界里解(见 hasExoticAncestry);下面 consistent 里的 boneWorld 默认也是这么摆的
-    const applied = applyConstraints(part, base, animation, time, skin, { plainInherit: true })
+    const applied = applyConstraints(part, base, animation, time, skin)
     return { base, locals: applied.locals, world: applied.world }
   }
   const setupSample = sampleAt(null, 0)
   const sampled = part.animations.map((animation) => {
     const times = bakeTimes(animation)
-    const jumps = jumpTimes(animation)
+    const jumps = jumpTimes(animation, is38)
     return {
       times,
       samples: times.map((time) => sampleAt(animation, time)),
@@ -270,46 +300,45 @@ export function bakeConstraints(part: SkeletonPart, issues: IssueCollector, skin
   })
   const everySample = [setupSample, ...sampled.flatMap((a) => [...a.samples, ...a.before.filter((b): b is Sample => b !== null)])]
 
-  // ── 约束作用之后每根骨骼的局部值 ──
+  // ── 约束作用之后每根骨骼的局部值(写出去的骨骼都是默认继承,所以要的是「按完整继承接到父骨骼上」的那种局部值)──
   // ⚠️ 不能直接用求解器的 locals:它是 Spine 的「applied 值」,约束摆完一根骨骼当场相对父骨骼**那一刻**的矩阵折出来的。
   // path / transform 约束的骨骼列表里子骨骼排在父骨骼前面时(7042_01_02 的八根骨骼是从梢到根列的),父骨骼随后又被摆了一次,
   // 子骨骼的世界矩阵留在原地、applied 值却是相对旧的父骨骼的 —— 照它烘出来接上去差两千多像素。世界矩阵是对的(对过标准答案),
   // 所以:applied 值接到父骨骼最终的矩阵上还原得出世界矩阵就用它(IK 改的是局部值,旋转 / 缩放的写法原样留着),还原不出就由世界矩阵反解。
-  /** 这根骨骼相对 parent 的局部矩阵(只继承位置的骨骼,线性部分就是世界的) */
+  // 非默认继承的骨骼是同一回事:它的局部值是给那种继承模式用的,按完整继承接上去还原不出世界矩阵(父骨骼转了 / 缩放了的时候)就反解;
+  // 还原得出的(父骨骼链没转也没缩放,继承模式没起作用)原样留着,一个键都不多写。
+  /** 这根骨骼相对 parent 的局部矩阵 */
   const localMatrix = (s: Sample, bone: number, parent: number): Affine | null => {
     if (parent < 0) return s.world[bone]!
     const inv = invert(s.world[parent]!)
-    if (inv === null) return null
-    const m = multiply(inv, s.world[bone]!)
-    return part.bones[bone]!.transformMode === 1 ? { ...s.world[bone]!, x: m.x, y: m.y } : m
+    return inv === null ? null : multiply(inv, s.world[bone]!)
   }
   /** 拆出来的 scaleX 恒正;骨骼本来是反着的(scaleX < 0)就换成等价的另一种写法(转 180°、两个缩放都反号),免得相邻两个采样一正一反 */
   const like = (l: BoneLocal, reference: BoneLocal): BoneLocal =>
     l.scaleX * reference.scaleX < 0 ? { ...l, rotation: l.rotation + 180, scaleX: -l.scaleX, scaleY: -l.scaleY } : l
+  /** 当成默认继承的骨骼(boneWorld 按它接:引擎里就是这么接的) */
+  const plain: readonly BoneRecord[] = part.bones.map((b) => (b.transformMode === 0 ? b : { ...b, transformMode: 0 }))
   const consistent = (s: Sample, bone: number): boolean => {
-    const record = part.bones[bone]!
+    const record = plain[bone]!
     const built = boneWorld(record, s.locals[bone]!, record.parent < 0 ? null : s.world[record.parent]!)
     const w = s.world[bone]!
     return Math.hypot(built.x - w.x, built.y - w.y) <= 1e-3
       && Math.max(Math.abs(built.a - w.a), Math.abs(built.b - w.b), Math.abs(built.c - w.c), Math.abs(built.d - w.d)) <= 1e-5
   }
-  /** 一根骨骼在所有采样里用同一种来源:只要有一个采样 applied 值还原不出世界矩阵,就全部由世界矩阵反解(继承模式特殊的反解不了,不动) */
+  /** 一根骨骼在所有采样里用同一种来源:只要有一个采样 applied 值还原不出世界矩阵,就全部由世界矩阵反解 */
   const resolved = new Set<number>()
-  for (const bone of candidates) {
-    if (part.bones[bone]!.transformMode >= 2) continue
-    if (everySample.some((s) => !consistent(s, bone))) resolved.add(bone)
-  }
+  for (const bone of candidates) if (everySample.some((s) => !consistent(s, bone))) resolved.add(bone)
   const appliedLocal = (s: Sample, bone: number): BoneLocal => {
     if (!resolved.has(bone)) return like(s.locals[bone]!, s.base[bone]!)
     const m = localMatrix(s, bone, part.bones[bone]!.parent)
     return m === null ? s.locals[bone]! : like(decompose(m), s.base[bone]!)
   }
 
-  // ── 改挂:约束带出了斜切的骨骼,往上找一个相对它不带斜切的祖先 ──
+  // ── 改挂:约束 / 继承模式带出了斜切的骨骼,往上找一个相对它不带斜切的祖先 ──
   const hoisted = new Map<number, number>()
   for (const bone of [...candidates].sort((p, q) => p - q)) {
     const record = part.bones[bone]!
-    if (record.parent < 0 || record.transformMode !== 0) continue
+    if (record.parent < 0) continue
     if (!everySample.some((s) => changedGroups(appliedLocal(s, bone), s.base[bone]!).includes('shear'))) continue
     for (let ancestor = part.bones[record.parent]!.parent; ancestor >= 0; ancestor = part.bones[ancestor]!.parent) {
       const clean = everySample.every((s) => {
@@ -319,7 +348,7 @@ export function bakeConstraints(part: SkeletonPart, issues: IssueCollector, skin
       if (!clean) continue
       hoisted.set(bone, ancestor)
       issues.add('info', `bone.${record.name}`,
-        `约束在世界空间里转它,而父骨骼 "${part.bones[record.parent]!.name}" 缩放不均匀,留在它下面要靠斜切才摆得出来 —— 改挂到 "${part.bones[ancestor]!.name}" 下面(世界姿势不变)`)
+        `${inherit.has(bone) ? `它${INHERIT_NAMES[record.transformMode] ?? '不是默认继承'}` : '约束在世界空间里转它'},而父骨骼 "${part.bones[record.parent]!.name}" 缩放不均匀,留在它下面要靠斜切才摆得出来 —— 改挂到 "${part.bones[ancestor]!.name}" 下面(世界姿势不变)`)
       break
     }
   }
@@ -327,13 +356,15 @@ export function bakeConstraints(part: SkeletonPart, issues: IssueCollector, skin
   const localOf = (s: Sample, bone: number): BoneLocal => {
     const ancestor = hoisted.get(bone)
     if (ancestor === undefined) return appliedLocal(s, bone)
-    return { ...decompose(localMatrix(s, bone, ancestor)!), shearX: 0, shearY: 0 }
+    // like:骨骼自己的 scaleX 动画过零(翻牌)时写法跟着它的符号走,不然过零前后旋转差 180°、scaleY 反号,两帧之间插出一个压扁的姿势
+    return { ...like(decompose(localMatrix(s, bone, ancestor)!), s.base[bone]!), shearX: 0, shearY: 0 }
   }
   const ALL_GROUPS: readonly Group[] = ['rotate', 'translate', 'scale', 'shear']
   const groupsOf = (s: Sample, bone: number): readonly Group[] => (hoisted.has(bone) ? ALL_GROUPS : changedGroups(appliedLocal(s, bone), s.base[bone]!))
 
-  // ── setup 姿势 ──
-  const bones = part.bones.map((bone, i) => {
+  // ── setup 姿势(烘过的骨骼继承模式一律改成默认)──
+  const bones = part.bones.map((record, i) => {
+    const bone = inherit.has(i) || rootMode(record) ? { ...record, transformMode: 0 } : record
     if (!candidates.has(i) || groupsOf(setupSample, i).length === 0) return bone
     const l = localOf(setupSample, i)
     return { ...bone, parent: hoisted.get(i) ?? bone.parent, x: l.x, y: l.y, rotation: nearestTurn(l.rotation, bone.rotation), scaleX: l.scaleX, scaleY: l.scaleY, shearX: l.shearX, shearY: l.shearY }
@@ -401,6 +432,25 @@ export function bakeConstraints(part: SkeletonPart, issues: IssueCollector, skin
   const moving = new Set<string>()
   for (const perBone of bakedKeys) {
     for (const [bone, groups] of perBone) for (const [g, keys] of groups) if (!atRest(g, keys)) moving.add(`${bone}:${g}`)
+  }
+
+  // ── 报告:每根非默认继承的骨骼一条 ──
+  const GROUP_NAMES: Record<Group, string> = { rotate: '旋转', translate: '位移', scale: '缩放', shear: '斜切' }
+  for (const bone of [...inherit].sort((p, q) => p - q)) {
+    const record = part.bones[bone]!
+    const mode = INHERIT_NAMES[record.transformMode] ?? `transformMode=${record.transformMode}`
+    // 真的写了键的通道(烘出来一直停在 setup 上的不写键,见上面的 moving)
+    const keyed = ALL_GROUPS.filter((g) => moving.has(`${bone}:${g}`))
+    if (keyed.length === 0 && groupsOf(setupSample, bone).length === 0) {
+      issues.add('info', `bone.${record.name}`, `Spine 里它${mode},引擎的节点只有完整继承 —— setup 和所有动画里按完整继承摆出来都一样(父骨骼那一链没转 / 没缩放),直接改成默认继承,没有烘键`)
+      continue
+    }
+    const what = keyed.length > 0
+      ? `按 Spine 里的姿势把它的${keyed.map((g) => GROUP_NAMES[g]).join(' / ')}烘成了关键帧(${BAKE_FPS} fps)`
+      : '按 Spine 里的姿势改了它的 setup 值(各条动画里它相对父骨骼都停在那儿,没有烘键)'
+    issues.add('approximated', `bone.${record.name}`,
+      `Spine 里它${mode},引擎的节点只有完整继承 —— ${what},继承模式改成默认;在引擎里改它或它的祖先的动画,要跟着改烘出来的值`
+      + (record.skinRequired ? `;皮肤专属的骨骼,按初始皮肤 "${skin}" 烘的` : ''))
   }
 
   const animations = part.animations.map((animation, index) => {

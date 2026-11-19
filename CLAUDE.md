@@ -95,13 +95,15 @@ pnpm unity <骨架文件或目录> [--out 目录] [--ppu 100] [--atlas 图集] [
 `--rp` 不给的话会**从输出目录往上找 Unity 工程的 `Packages/manifest.json`**
 自己判断内置管线还是 URP —— 两套的默认 sprite 材质不是同一个,给错了整个角色是粉红的。
 
-**约束(IK / transform / path)导出前烘成受约束骨骼的关键帧**,三个引擎共用(`src/spine-convert/prepare.ts`),每个约束报一条 approximated。
+**约束(IK / transform / path)和非默认继承的骨骼导出前烘成关键帧**,三个引擎共用(`src/spine-convert/prepare.ts`),每个约束、每根这样的骨骼报一条 approximated。
 求解器 `src/spine-eval/constraints.ts` 是自己写的,规则对照 Spine 运行时的输出定(`tools/spine-oracle` 调用户工程里的 spine-csharp,只当黑盒;
 数据在 `res/spine-oracle/`;真实骨架凑不出对照组的靠合成探针 `tools/spine-oracle/probes.mjs`)。⚠️ 约束在世界空间里转骨骼、父骨骼缩放又不均匀时,
 骨骼会**改挂**到缩放均匀的祖先下面(不然要靠斜切)。path 的非匀速 / 间距 fixed / 方向 chain 没做(没样本),报 loss。
-⚠️ **非默认继承**(不继承旋转 / 缩放)求解器按 Spine 的规则算得出来(`exactInherit`,和运行时逐根骨骼对过),但引擎的节点只有完整继承:
-产物里这些骨骼按完整继承摆、报 approximated,烘焙也在那个世界里解约束(`plainInherit`)—— 依赖它们的约束和 Spine 里不一样。
-把这些骨骼也烘成关键帧才能一致,**没做,等用户定**。详见 [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md)。
+⚠️ **非默认继承**(只继承位置 / 不继承旋转 / 不继承缩放):引擎的节点只有完整继承,所以这些骨骼按 Spine 里真正的世界姿势
+(求解器按 Spine 的规则算,`exactInherit`,和运行时逐根骨骼对过)相对父骨骼反解、和约束同一次采样烘成关键帧,写出去的继承模式是默认 ——
+依赖它们的约束跟着一致;五种继承模式位置都一样,所以原地烘的只动旋转 / 缩放,位移时间轴原样留着(改挂的四组都烘)。只烘**初始皮肤下启用的**(皮肤专属、没启用的
+照旧按完整继承摆、报 approximated,用 `--skin` 指定那套皮肤才烘);不继承旋转的骨骼在父矩阵带斜切时烘完也带斜切(Spine 里它本来就是
+斜着拉长的),Godot 精确、Unity / Cocos 丢斜切并照常报。详见 [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md)。
 
 **网格有两条路径。** 默认 SpriteRenderer + SpriteSkin;**只有** SpriteSkin 表达不了的网格
 (有 deform 顶点动画 / 绑定姿势非刚性 / 图集缩放不一致)改走 SkinnedMeshRenderer + Mesh `.asset`,

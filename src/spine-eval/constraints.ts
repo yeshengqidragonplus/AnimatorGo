@@ -13,7 +13,7 @@ import {
 /**
  * Spine 约束的求值:IK(一根 / 两根骨骼)、transform 约束和 path 约束。输入是「绑定姿势 + 骨骼时间轴」的局部值(pose.ts 的 localsAt),
  * 输出是约束作用之后每根骨骼的**局部值**(Spine 叫 applied transform)和世界矩阵。三个引擎都没有行为一致的约束,
- * 导出前用它把受约束骨骼的姿势按 30 fps 烘成关键帧(spine-convert/bakeConstraints.ts)。
+ * 导出前用它把受约束骨骼的姿势按 30 fps 烘成关键帧(spine-convert/prepare.ts 的 bakeConstraints)。
  *
  * ## 这份实现是怎么来的
  *
@@ -31,8 +31,8 @@ import {
  *
  * ## 继承模式
  *
- * 默认按 Spine 的规则算五种继承模式(pose.ts 的 boneWorld + exactInherit),结果和运行时一致。烘焙传 `plainInherit`:
- * 三种「不继承旋转 / 缩放」的模式按完整继承算 —— 引擎的节点表达不了,产物里那些骨骼就是那么摆的(SolveOptions)。
+ * 五种继承模式都按 Spine 的规则算(pose.ts 的 boneWorld + exactInherit),结果和运行时一致。引擎的节点只有完整继承,
+ * 所以烘焙把非默认继承的骨骼也烘成关键帧(局部值由这里给出的世界矩阵相对父骨骼反解)—— 没有「按完整继承近似着解」这回事了。
  *
  * ## 没做的
  *
@@ -610,15 +610,6 @@ export function activeUnder(part: SkeletonPart, skin: string | undefined): { bon
   }
 }
 
-export interface SolveOptions {
-  /**
-   * 三种「不继承旋转 / 缩放」的继承模式按完整继承算,整个求解在「引擎里实际摆出来的那个世界」里做。默认不开 = 按 Spine 的规则算,
-   * 结果和运行时一致。烘焙开着它:引擎的节点表达不了这三种继承,产物里这些骨骼是按完整继承摆的(导出器报 approximated),
-   * 约束的目标 / 受约束的骨骼在它们下面时,得跟着产物里实际的位置解,不然受约束的部件和这些骨骼上的部件对不上。
-   */
-  readonly plainInherit?: boolean
-}
-
 export interface ConstrainedPose {
   /** 约束作用之后每根骨骼的局部值 */
   readonly locals: BoneLocal[]
@@ -643,10 +634,10 @@ export function constrainedBones(part: SkeletonPart): Set<number> {
  * - **3.8** 由原始局部值重算:一个约束改了某根骨骼之后,以前作用在它后代上的约束结果就没了(头上的约束排在身体的约束前面,等于白做)
  * - **4.x** 约束改过的局部值留着,只是接到父骨骼的新矩阵上:以前的约束结果跟着父骨骼一起动(对照 4.1 的标准答案:chef_woman1 的 body_B)
  */
-export function applyConstraints(part: SkeletonPart, base: readonly BoneLocal[], animation: AnimationData | null, time: number, skin?: string, options: SolveOptions = {}): ConstrainedPose {
+export function applyConstraints(part: SkeletonPart, base: readonly BoneLocal[], animation: AnimationData | null, time: number, skin?: string): ConstrainedPose {
   const bones = part.bones
   const count = bones.length
-  const pose: PoseOptions = { exactInherit: options.plainInherit !== true }
+  const pose: PoseOptions = { exactInherit: true }
   const locals = base.map((l) => ({ ...l }))
   const forgetful = part.header.major === '3.8'
   const world: Affine[] = new Array<Affine>(count).fill(IDENTITY)
@@ -738,17 +729,17 @@ export function applyConstraints(part: SkeletonPart, base: readonly BoneLocal[],
   return { locals, world }
 }
 
-export function constrainedLocalsAt(part: SkeletonPart, animation: AnimationData | null, time: number, skin?: string, options: SolveOptions = {}): BoneLocal[] {
+export function constrainedLocalsAt(part: SkeletonPart, animation: AnimationData | null, time: number, skin?: string): BoneLocal[] {
   const base = animation === null ? setupLocals(part.bones) : localsAt(part, animation, time)
-  return applyConstraints(part, base, animation, time, skin, options).locals
+  return applyConstraints(part, base, animation, time, skin).locals
 }
 
 /** setup 姿势下(约束也作用)每根骨骼的世界矩阵 */
-export function constrainedSetup(part: SkeletonPart, skin?: string, options: SolveOptions = {}): Affine[] {
-  return applyConstraints(part, setupLocals(part.bones), null, 0, skin, options).world
+export function constrainedSetup(part: SkeletonPart, skin?: string): Affine[] {
+  return applyConstraints(part, setupLocals(part.bones), null, 0, skin).world
 }
 
 /** 动画在时间 t 时(约束也作用)每根骨骼的世界矩阵 */
-export function constrainedPoseAt(part: SkeletonPart, animation: AnimationData, time: number, skin?: string, options: SolveOptions = {}): Affine[] {
-  return applyConstraints(part, localsAt(part, animation, time), animation, time, skin, options).world
+export function constrainedPoseAt(part: SkeletonPart, animation: AnimationData, time: number, skin?: string): Affine[] {
+  return applyConstraints(part, localsAt(part, animation, time), animation, time, skin).world
 }

@@ -14,8 +14,9 @@ import { lastPerProperty } from '../spine-format/duplicateTimelines.ts'
  * - 曲线:线性、阶梯、贝塞尔。**3.8 的控制点是归一化的,4.x 是绝对的**,两套都认
  * - **3.8 的旋转走最短路径**(相邻两帧差超过 180° 时折回来),4.x 不折
  * - 继承模式:默认与 onlyTranslation 总是按 Spine 的算。其余三种(noRotationOrReflection / noScale /
- *   noScaleOrReflection)**默认按完整继承算** —— 引擎的节点表达不了,导出的产物就是这么摆的,导出器对这些骨骼报了 approximated;
- *   要 Spine 真正的姿势开 `exactInherit`(规则对照运行时的输出定的,见 stretchOf / unscaledAxes),约束求解器默认开着
+ *   noScaleOrReflection)**默认按完整继承算**,要 Spine 真正的姿势开 `exactInherit`(规则对照运行时的输出定的,见 stretchOf / unscaledAxes),
+ *   约束求解器总是开着。引擎的节点只有完整继承:导出前这些骨骼已经烘成关键帧、改成默认继承了(spine-convert/prepare.ts),
+ *   烘完的骨架怎么求值都一样;还带着继承模式的只剩初始皮肤下没启用的皮肤专属骨骼,产物里按完整继承摆(导出器报 approximated)
  * - **不做约束**:IK / transform / path 一律不应用(那是 constraints.ts)。调用方要知道这一点
  *
  * ## 时间轴语义(见 docs/FORMAT.md)
@@ -102,7 +103,7 @@ export interface PoseOptions {
   readonly unityCompatible?: boolean
   /**
    * 三种「不继承旋转 / 缩放」的继承模式按 Spine 的规则算(见 stretchOf / unscaledAxes)。不开的话它们按完整继承算 ——
-   * 引擎的节点只有完整继承,导出的产物里这些骨骼就是那样摆的。`unityCompatible` 开着时这一项不起作用。
+   * 引擎的节点只有完整继承,没烘成关键帧的这种骨骼(初始皮肤下没启用的)产物里就是那样摆的。`unityCompatible` 开着时这一项不起作用。
    */
   readonly exactInherit?: boolean
 }

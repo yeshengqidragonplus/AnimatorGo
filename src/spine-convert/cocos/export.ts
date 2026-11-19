@@ -507,7 +507,12 @@ export function exportToCocos(input: SkeletonPart, atlas: Atlas, sources: Readon
     const parent = bone.parent < 0 ? root : boneNode[bone.parent]!
     const l = locals[i]!
     boneNode[i] = doc.node({ name: names.claim(parent, bone.name), parent, x: l.x, y: l.y, rotation: cocosRotation(l), scaleX: l.scaleX, scaleY: l.scaleY })
-    if (bone.transformMode !== 0) issues.add('approximated', `bone.${bone.name}`, 'Cocos 的节点只有完整继承,Spine 的非默认继承模式(不继承旋转 / 缩放等)无法表达,按完整继承处理')
+    // 非默认继承的骨骼前处理里已经烘成关键帧、改成默认继承了(prepare.ts);还带着继承模式的只剩初始皮肤下没启用的皮肤专属骨骼
+    if (bone.transformMode !== 0) {
+      issues.add('approximated', `bone.${bone.name}`,
+        '皮肤专属的骨骼,初始皮肤下没启用,它的非默认继承(不继承旋转 / 缩放等)没有烘成关键帧 —— Cocos 的节点只有完整继承,按完整继承摆;'
+          + '换到带它的皮肤时朝向 / 缩放和 Spine 里不一样(用 --skin 指定那套皮肤导出就会烘)')
+    }
     if (Math.abs(l.shearX) > 1e-6 || Math.abs(l.shearY) > 1e-6) {
       issues.add('approximated', `bone.${bone.name}`, `Cocos 的节点没有斜切(setup 是 ${l.shearX.toFixed(1)}° / ${l.shearY.toFixed(1)}°),已忽略 —— 挂在它下面的部件会歪`)
     }

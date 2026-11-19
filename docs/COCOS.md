@@ -90,8 +90,9 @@ anchor      = ((originalWidth/2 − offsetX) / region.width,  (originalHeight/2 
 **网格**:`AnimatorGoMesh`,顶点照 Spine 原样存(第 11 节),精确;**遮罩范围里的图片部件**也走它(Sprite 裁不了),四角按
 Spine 的 UpdateRegion 算到 slot 骨骼局部,单影响。
 
-**斜切 / 继承模式**:Cocos 的节点没有斜切、只有完整继承,和 Unity 一样忽略(报近似)。端到端测试按同样忽略的 Spine 求值
-(`unityCompatible`)比,别的地方必须精确。
+**斜切 / 继承模式**:Cocos 的节点没有斜切,和 Unity 一样忽略(报近似)。端到端测试按同样忽略的 Spine 求值(`unityCompatible`)比,
+别的地方必须精确。节点只有完整继承:非默认继承的骨骼前处理里已经按 Spine 里的姿势烘成关键帧、改成默认继承了
+([CONSTRAINTS.md](CONSTRAINTS.md) 第 3 节末尾),到写出器这里还带着继承模式的只剩初始皮肤下没启用的皮肤专属骨骼(按完整继承摆,报近似)。
 
 ## 4. 动画
 
@@ -255,7 +256,9 @@ gradle 模板要 compileSdk 36 + build-tools 36.0.0,本机只装到 35,`proj/gra
 - ~~IK / transform / path 约束~~ —— 已做(2026-11-15):导出前烘成受约束骨骼的关键帧,三个引擎共用,见 [CONSTRAINTS.md](CONSTRAINTS.md)。
   path 的非匀速 / 间距 fixed / 方向 chain 三种模式没做,报 loss
 - 两色染色 —— 只保留亮色
-- 斜切、非默认继承模式 —— 节点没有,报近似
+- 斜切 —— 节点没有,报近似
+- ~~非默认继承模式~~ —— 已做(2026-11-19):导出前按 Spine 里的姿势烘成关键帧,见 [CONSTRAINTS.md](CONSTRAINTS.md) 第 3 节末尾。
+  只烘初始皮肤下启用的;烘完带斜切的(不继承旋转 + 父矩阵带斜切)照上一条丢斜切
 - 事件 —— 报 loss
 
 ⚠️ 多个角色重叠、角色和同一个 Canvas 里别的 UI 谁先谁后:`Sorting2D` 是全局排序,不隔开会交错 / 盖住后面的 UI —— 见第 12 节(排序边界)。
