@@ -298,6 +298,39 @@ describe.skipIf(!hasAssets || !existsSync(sample.skel) || !existsSync(sample.atl
     for (const clip of scene.clips.values()) for (const tr of clip.tracks) expect(scene.resolveTrack(tr), `${clip.name}: ${tr.nodePath} ${tr.component ?? ''} ${tr.property}`).not.toBeNull()
   })
 
+  it('⭐ 换剪辑回 setup:每条剪辑给同一批属性打了键;按引擎的规则(没键的属性沿用上一条的值)接在别的剪辑后面播,和单独播一样', () => {
+    const { part, scene } = exported
+    const names = part.animations.map((a) => a.name)
+    if (names.length < 2) return
+    // 细到分量:这条只有 translateY、别的有 translate 的,x 也要补上
+    const targetsOf = (name: string) => scene.clips.get(name)!.tracks
+      .flatMap((tr) => (tr.kind === 'vector' ? tr.channels.flatMap((c, i) => (c.length > 0 ? [`${tr.nodePath}|${tr.property}[${i}]`] : [])) : [`${tr.nodePath}|${tr.component ?? ''}|${tr.property}`]))
+      .sort()
+    const expected = targetsOf(names[0]!)
+    for (const n of names) expect(targetsOf(n), `${n} 打了键的属性`).toEqual(expected)
+
+    const snapshot = (clip: string, t: number, after?: { clip: string; t: number }[]) => ({
+      drawn: scene.drawnAt(clip, t, after).map((d) => ({ path: d.node.path, corners: d.corners, frame: d.spriteFrame, color: d.color, order: d.sortingOrder, clippedBy: d.clippedBy?.path ?? null })),
+      masks: [...scene.clipPolygonsAt(clip, t, after)],
+    })
+    let checked = 0
+    names.forEach((name, i) => {
+      const duration = scene.clips.get(name)!.duration
+      // 接在前一条和后一条后面各试一次,上一条停在中间和结尾
+      for (const previous of new Set([names[(i + names.length - 1) % names.length]!, names[(i + 1) % names.length]!])) {
+        if (previous === name) continue
+        const before = scene.clips.get(previous)!.duration
+        for (const stop of [before * 0.37, before]) {
+          for (const t of [0, duration * 0.5]) {
+            expect(snapshot(name, t, [{ clip: previous, t: stop }]), `${previous}@${stop.toFixed(3)} → ${name}@${t.toFixed(3)}`).toEqual(snapshot(name, t))
+            checked++
+          }
+        }
+      }
+    })
+    expect(checked).toBeGreaterThan(0)
+  })
+
   it('没有一条曲线在同一时刻(引擎按 1e-6 认)有两个键', () => {
     const { files } = exported
     for (const [p, content] of files) {
@@ -517,5 +550,85 @@ describe('排序边界(isolate):根节点下首尾各一个 AnimatorGoSortingBou
     const off = exportSynth(true, 'off')
     expect(off.total).toBe(0)
     expect(off.result.runtime).toBe(true)
+  })
+})
+
+describe('换剪辑回 setup(合成骨架:骨骼的单个分量、换图、颜色、绘制顺序各一种)', () => {
+  const image = { width: 8, height: 8 }
+  const ANIMATIONS = {
+    // 手臂转、只动 x、换图、变透明、挪到最上面
+    act: {
+      bones: { arm: { rotate: [{ time: 0, value: 0 }, { time: 1, value: 90 }], translatex: [{ time: 0, value: 0 }, { time: 1, value: 20 }] } },
+      slots: { a: { attachment: [{ time: 0.5, name: 'img2' }], rgba: [{ time: 0, color: 'ffffffff' }, { time: 1, color: 'ffffff80' }] } },
+      drawOrder: [{ time: 0.5, offsets: [{ slot: 'a', offset: 1 }] }],
+    },
+    // 手臂只动 y、缩放
+    move: { bones: { arm: { translatey: [{ time: 0, value: 0 }, { time: 1, value: 7 }], scale: [{ time: 0, x: 1, y: 1 }, { time: 1, x: 2, y: 2 }] } } },
+    // 手臂什么都不动
+    still: { bones: { root: { translate: [{ time: 0, x: 0, y: 0 }, { time: 1, x: 5, y: 0 }] } } },
+  }
+  const build = (animations: Record<string, unknown>) => {
+    const part = fromJson({
+      skeleton: { hash: 'synth', spine: '4.1.24', images: './', audio: '' },
+      bones: [{ name: 'root' }, { name: 'arm', parent: 'root', x: 10, y: 3, rotation: 30, length: 20 }],
+      slots: [{ name: 'a', bone: 'arm', attachment: 'img' }, { name: 'b', bone: 'root', attachment: 'img' }],
+      skins: [{ name: 'default', attachments: { a: { img: image, img2: image }, b: { img: image } } }],
+      animations,
+    })
+    const atlas = parseAtlas('\npage.png\nsize: 16, 8\nfilter: Linear, Linear\nimg\n  bounds: 0, 0, 8, 8\nimg2\n  bounds: 8, 0, 8, 8\n')
+    const sources = new Map<string, Image>([['page.png', { width: 16, height: 8, data: new Uint8Array(16 * 8 * 4).fill(255) }]])
+    const result = exportToCocos(part, atlas, sources, { name: 'synth', skipImages: true })
+    const scene = loadCocosScene(new Map(result.files.map((f) => [f.path, f.content])), 'synth.prefab')
+    const snapshot = (clip: string | null, t: number, after?: { clip: string; t: number }[]) =>
+      scene.drawnAt(clip, t, after).map((d) => ({ path: d.node.path, corners: d.corners, frame: d.spriteFrame, color: d.color, order: d.sortingOrder }))
+    return { result, scene, snapshot }
+  }
+  const track = (scene: ReturnType<typeof build>['scene'], clip: string, node: string, property: string) =>
+    scene.clips.get(clip)!.tracks.find((t) => t.nodePath.endsWith(node) && t.property === property)
+
+  it('⭐ 接在别的动画后面播:没键的骨骼、换过的图、改过的颜色、挪过的先后都回到 setup', () => {
+    const { scene, snapshot } = build(ANIMATIONS)
+    // act 播完确实把这些都改了(不然下面的比较没有意义)
+    expect(snapshot('act', 1)).not.toEqual(snapshot(null, 0))
+    // still 只动 root:接在 act / move 后面,和刚实例化出来就播 still 一样
+    for (const t of [0, 0.5, 1]) {
+      expect(snapshot('still', t, [{ clip: 'act', t: 1 }]), `act → still@${t}`).toEqual(snapshot('still', t))
+      expect(snapshot('still', t, [{ clip: 'move', t: 1 }, { clip: 'act', t: 0.7 }]), `move → act → still@${t}`).toEqual(snapshot('still', t))
+      expect(snapshot('move', t, [{ clip: 'act', t: 1 }]), `act → move@${t}`).toEqual(snapshot('move', t))
+      expect(snapshot('act', t, [{ clip: 'move', t: 1 }]), `move → act@${t}`).toEqual(snapshot('act', t))
+    }
+    // still 自己在 root 上的位移照常起作用
+    expect(scene.worldAt('still', 1, [{ clip: 'act', t: 1 }]).get('root')!.x).toBeCloseTo(5, 6)
+  })
+
+  it('补的键取 prefab 里的值,细到分量:move 只有 translateY,x 也补上(act 动过 x);act 的 y、缩放同理', () => {
+    const { result, scene } = build(ANIMATIONS)
+    const only = (keys: readonly { time: number; value: number }[]) => { expect(keys.length).toBe(1); expect(keys[0]!.time).toBe(0); return keys[0]!.value }
+    // arm 的 setup:位置 (10, 3)、转 30°、缩放 1
+    const movePosition = track(scene, 'move', 'arm', 'position')!
+    expect(only(movePosition.channels[0]!)).toBe(10)
+    expect(movePosition.channels[1]!.length).toBe(2)
+    expect(only(track(scene, 'move', 'arm', 'eulerAngles')!.channels[2]!)).toBe(30)
+    const actPosition = track(scene, 'act', 'arm', 'position')!
+    expect(actPosition.channels[0]!.length).toBe(2)
+    expect(only(actPosition.channels[1]!)).toBe(3)
+    expect(only(track(scene, 'act', 'arm', 'scale')!.channels[0]!)).toBe(1)
+    for (const property of ['position', 'eulerAngles', 'scale']) expect(track(scene, 'still', 'arm', property), `still 的 arm.${property}`).toBeDefined()
+    // 换图 / 颜色 / 先后:still 和 move 里各有一条只有一个键的轨道
+    for (const clip of ['still', 'move']) {
+      const tracks = scene.clips.get(clip)!.tracks
+      expect(tracks.filter((t) => t.property === 'active').map((t) => t.objectValues), `${clip} 的 active`).toEqual(expect.arrayContaining([[true], [false]]))
+      expect(tracks.filter((t) => t.property === 'color').length, `${clip} 的 color`).toBeGreaterThan(0)
+      expect(tracks.filter((t) => t.property === 'sortingOrder').every((t) => t.channels[0]!.length === 1), `${clip} 的 sortingOrder`).toBe(true)
+      expect(tracks.filter((t) => t.property === 'sortingOrder').length, `${clip} 的 sortingOrder`).toBeGreaterThan(0)
+    }
+    expect(result.issues.find((i) => i.path === 'animation')?.level).toBe('info')
+  })
+
+  it('只有一条动画的骨架不用补,也不报', () => {
+    const { result, scene } = build({ act: ANIMATIONS.act })
+    expect(result.issues.some((i) => i.path === 'animation')).toBe(false)
+    expect(track(scene, 'act', 'arm', 'scale')).toBeUndefined()
+    expect(track(scene, 'act', 'arm', 'position')!.channels[1]!.length).toBe(0)
   })
 })

@@ -86,6 +86,18 @@ export class PrefabDoc extends Doc {
     return this.seedOf.get(node) ?? ''
   }
 
+  /** `pathOf` 的反查:动画轨道的节点路径 → 节点下标 */
+  nodeAt(path: string): number | undefined {
+    for (const [index, p] of this.seedOf) if (p === path) return index
+    return undefined
+  }
+
+  /** 节点上 `__type__` 是 type 的那个组件(没有就 undefined) */
+  componentOf(node: number, type: string): Json | undefined {
+    for (const c of this.objects[node]!['_components'] as Ref[]) if (this.objects[c.__id__]!['__type__'] === type) return this.objects[c.__id__]
+    return undefined
+  }
+
   node(spec: NodeSpec): number {
     const parentPath = spec.parent === null ? null : this.pathOf(spec.parent)
     const path = parentPath === null ? '' : parentPath === '' ? spec.name : `${parentPath}/${spec.name}`

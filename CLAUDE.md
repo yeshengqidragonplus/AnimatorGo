@@ -164,6 +164,9 @@ Spine 的像素 = Cocos 的单位、Y 朝上、角度逆时针,不用换算。�
 重叠的角色部件交错、排在角色后面的普通 UI 被盖住(实测)。根节点下首尾各放一个 `AnimatorGoSortingBoundary`(不画东西的 UIRenderer,
 把自己标成遮罩入口让批处理冲掉排序队列,Web 看 `stencilStage`、原生看 `maskMode`)把角色隔成一个按层级顺序画的整体;`--isolate` 默认
 auto = 本来就带脚本组件的骨架才加(纯图片部件的保持零脚本);放进 `cc.Mask` 里自动失效(不然会把外层遮罩栈弹掉)。
+⚠️ **`cc.Animation` 换剪辑不回 setup**:新剪辑没有键的属性留着上一条剪辑的值(实测:猫从 swim 切到 idle,前爪还是游泳时换上的图)。
+所以**每条剪辑都给「任何一条剪辑动过的属性」打键** —— 自己没有键的补一个 0 时刻的键,值取 prefab 里的(`withRestTracks`,细到 position / scale
+的分量;骨骼、换图、颜色、先后都算)。新加一种轨道时不用管它,但轨道的目标必须在 `restValue` 里认得出来,不然导出直接抛。
 详见 [docs/COCOS.md](docs/COCOS.md)。
 
 Cocos 侧的验证:本机编辑器 `C:/ProgramData/cocos/editors/Creator/3.8.8/CocosCreator.exe`(引擎源码在它的
@@ -176,7 +179,9 @@ Cocos 侧的验证:本机编辑器 `C:/ProgramData/cocos/editors/Creator/3.8.8/C
 collect.mjs,逐帧比;Android 真机:`build-android.json` 命令行构建只生成 gradle 工程,自己 `gradlew.bat probe:assembleDebug`(JDK 17,SDK / NDK
 路径在 `~/.CocosCreator/profiles/v2/packages/android.json`),`adb reverse tcp:8082 tcp:8082` 把帧送回电脑。⚠️ 浏览器面板藏着时页面的 rAF 不走,引擎初始化卡在等第一帧 —— 打开构建目录旁的
 `probe.html`(把 `requestAnimationFrame` 换成 `setTimeout` 再加载 `index.js`);探针场景的相机要清颜色(`_clearFlags=7`),不然
-面板藏着时绘制缓冲不清、截图全是上一帧的鬼影。端到端测试把写出的 prefab 和 `.anim` 读回来按 Cocos 的规则算四角 / 网格顶点 /
+面板藏着时绘制缓冲不清、截图全是上一帧的鬼影。⚠️ 静态服务不发缓存头:隔了几天重建再打开同一个地址,浏览器按启发式缓存直接用旧的剪辑 / 场景
+(2026-11-26 被它骗过,以为修复没生效)—— 换个源地址(`localhost` ↔ `127.0.0.1`)打开;探针工程 `assets/export/<骨架>/` 里早期命名的
+`<骨架>@<动画>.anim` 和现在的 `<动画>.anim` uuid 相同,留着会被引擎拿去用,重导前清掉。端到端测试把写出的 prefab 和 `.anim` 读回来按 Cocos 的规则算四角 / 网格顶点 /
 谁被裁 / 显隐 / 先后 / 颜色(网格顶点 import 运行时那份蒙皮代码算),和 Spine 求值比。
 
 Unity 角色读回(我们导到 Unity、又在 Unity 里改过的,或别人在 Unity 里做的)→ Godot / Cocos / Spine JSON:

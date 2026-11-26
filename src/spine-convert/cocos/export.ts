@@ -14,7 +14,7 @@ import { sequenceCycle, sequenceFrameAt, sequenceRegionName, sequenceSteps, type
 import { slotColorAt, unpackRgba, type Rgba } from '../../spine-eval/color.ts'
 import { IssueCollector, type ConversionIssue } from '../types.ts'
 import { prepareForEngine } from '../prepare.ts'
-import { CLIP_CLASS, cocosUuid, MESH_CLASS, spriteFrameUuid } from '../../cocos/ids.ts'
+import { CLIP_CLASS, CLIP_TYPE, cocosUuid, MESH_CLASS, MESH_TYPE, spriteFrameUuid } from '../../cocos/ids.ts'
 import { animation, BLEND, clipComponent, meshRenderer, PrefabDoc, sorting2D, sortingBoundary, sprite, uiTransform } from '../../cocos/json.ts'
 import { CONSTANT, realKeys, type RealKey, type Segment } from '../../cocos/curve.ts'
 import { clipJson, type PathStep, type Track } from '../../cocos/clip.ts'
@@ -394,6 +394,109 @@ function objectSteps(steps: readonly { t: number; v: unknown }[]): { times: numb
 /** 线性键(采样来的) */
 const linearKeys = (times: readonly number[], values: readonly number[]): RealKey[] => realKeys(times, values, times.map(() => undefined))
 
+// ─── 换剪辑回 setup ──────────────────────────────────────────────────────────
+
+/** 一条轨道的目标:节点路径 + 组件 + 属性(同一个目标在各条剪辑里是同一个字符串) */
+const targetOf = (path: readonly PathStep[]): string => path.map((p) => (typeof p === 'string' ? `.${p}` : 'node' in p ? p.node : `:${p.component}`)).join('')
+
+/** 轨道路径里的组件写的是类名;prefab 里脚本组件的 `__type__` 是压缩过的 uuid */
+const TYPE_OF_CLASS: Readonly<Record<string, string>> = { [MESH_CLASS]: MESH_TYPE, [CLIP_CLASS]: CLIP_TYPE }
+
+/**
+ * 轨道目标在 prefab 里的值 —— prefab 摆的就是 setup:新建出来的实例、没被任何动画碰过的属性就是这个值。
+ * `channel`:position / scale / eulerAngles 的 x y z,color 的 r g b a,别的属性只有 0。认不出来的直接抛(是导出器自己的 bug)
+ */
+function restValue(doc: PrefabDoc, path: readonly PathStep[], channel: number): number | boolean {
+  const fail = (): never => { throw new Error(`动画轨道 ${targetOf(path)} 在 prefab 里找不到对应的值`) }
+  const first = path[0]
+  const property = path[path.length - 1]
+  if (first === undefined || typeof first === 'string' || !('node' in first) || typeof property !== 'string') return fail()
+  const index = doc.nodeAt(first.node)
+  if (index === undefined) return fail()
+  if (path.length === 2) {
+    const node = doc.objects[index]!
+    const axis = (['x', 'y', 'z'] as const)[channel]
+    const vector = (field: string): number => (axis === undefined ? fail() : Number((node[field] as Record<string, number>)[axis]))
+    switch (property) {
+      case 'position': return vector('_lpos')
+      case 'scale': return vector('_lscale')
+      case 'eulerAngles': return vector('_euler')
+      case 'active': return node['_active'] === true
+      default: return fail()
+    }
+  }
+  const middle = path[1]
+  if (path.length !== 3 || middle === undefined || typeof middle === 'string' || !('component' in middle)) return fail()
+  const component = doc.componentOf(index, TYPE_OF_CLASS[middle.component] ?? middle.component)
+  if (component === undefined) return fail()
+  switch (property) {
+    case 'color': {
+      const key = (['r', 'g', 'b', 'a'] as const)[channel]
+      return key === undefined ? fail() : Number((component['_color'] as Record<string, number>)[key])
+    }
+    case 'sortingOrder': return Number(component['_sortingOrder'])
+    case 'order':
+    case 'endOrder': return Number(component[property])
+    default: return fail()
+  }
+}
+
+/**
+ * **换剪辑回 setup。** `cc.Animation` 换剪辑时,新剪辑没有键的属性保持上一条剪辑留下的值;Spine 的 AnimationState 换动画时,
+ * 上一条动画动过、新动画没动的属性回到 setup 姿势。不处理的话:一根骨骼在 A 里有键、B 里没有,从 A 切到 B 它停在 A 最后的姿势上;
+ * A 里换过的图、改过的颜色、挪过的先后也一样留着(Unity 靠 Animator 的 Write Defaults、Godot 靠 RESET 轨道兜着,Cocos 没有对应的机制)。
+ *
+ * 做法:所有剪辑动过的属性取并集,每条剪辑都要给并集里的每个属性(细到 position / scale 的分量)打键 —— 自己没有键的,
+ * 补一个 0 时刻的键,值取 prefab 里的(`rest`)。零脚本;代价是每条剪辑多几条只有一个键的轨道。
+ * deform 的 `shapeWeights` 本来就每条动画都写,不在这儿管。返回补完的轨道和补了几条。
+ */
+export function withRestTracks(
+  clips: readonly (readonly Track[])[],
+  rest: (path: readonly PathStep[], channel: number) => number | boolean,
+): { clips: Track[][]; added: number } {
+  interface Target { readonly kind: 'vector' | 'real' | 'object' | 'color'; readonly path: readonly PathStep[]; readonly components: 2 | 3; readonly channels: Set<number> }
+  const keyed = (c: readonly RealKey[] | null | undefined): boolean => c !== null && c !== undefined && c.length > 0
+  const targets = new Map<string, Target>()
+  for (const tracks of clips) {
+    for (const t of tracks) {
+      if (t.kind === 'realArray') continue
+      const id = targetOf(t.path)
+      let target = targets.get(id)
+      if (target === undefined) {
+        target = { kind: t.kind, path: t.path, components: t.kind === 'vector' ? t.components : 3, channels: new Set() }
+        targets.set(id, target)
+      }
+      if (t.kind === 'vector') t.channels.forEach((c, i) => { if (keyed(c)) target.channels.add(i) })
+    }
+  }
+  const hold = (path: readonly PathStep[], channel: number): RealKey[] => stepKeys([{ t: 0, v: Number(rest(path, channel)) }])
+  let added = 0
+  const out = clips.map((tracks) => {
+    const own = new Map(tracks.map((t, i) => [targetOf(t.path), i]))
+    const next = [...tracks]
+    for (const [id, target] of targets) {
+      const at = own.get(id)
+      if (at === undefined) {
+        added++
+        if (target.kind === 'vector') next.push({ kind: 'vector', path: target.path, components: target.components, channels: [0, 1, 2, 3].map((i) => (target.channels.has(i) ? hold(target.path, i) : null)) })
+        else if (target.kind === 'real') next.push({ kind: 'real', path: target.path, keys: hold(target.path, 0) })
+        else if (target.kind === 'color') next.push({ kind: 'color', path: target.path, channels: [0, 1, 2, 3].map((i) => hold(target.path, i)) })
+        else next.push({ kind: 'object', path: target.path, times: [0], values: [rest(target.path, 0)] })
+        continue
+      }
+      // 有这条轨道,但别的剪辑还动了它没动的分量(这条动画只有 translateY,别的动画有 translate)
+      const mine = next[at]!
+      if (mine.kind !== 'vector') continue
+      const missing = [...target.channels].filter((i) => !keyed(mine.channels[i]))
+      if (missing.length === 0) continue
+      added++
+      next[at] = { ...mine, channels: [0, 1, 2, 3].map((i) => (missing.includes(i) ? hold(mine.path, i) : (mine.channels[i] ?? null))) }
+    }
+    return next
+  })
+  return { clips: out, added }
+}
+
 function durationOf(anim: AnimationData): number {
   let end = 0
   for (const t of anim.timelines) {
@@ -724,7 +827,7 @@ export function exportToCocos(input: SkeletonPart, atlas: Atlas, sources: Readon
   const files: CocosFile[] = []
   const clipUuids: string[] = []
   const bonePath = boneNode.map((n) => doc.pathOf(n))
-  for (const anim of part.animations) {
+  const ownTracks = part.animations.map((anim) => {
     const tracks: Track[] = []
     const { kept, dropped } = lastPerProperty(anim.timelines)
     issues.scoped(anim.name, () => {
@@ -734,6 +837,16 @@ export function exportToCocos(input: SkeletonPart, atlas: Atlas, sources: Readon
       tracks.push(...deformTracks(anim, attachmentNodes, is38))
       if (kept.some((t) => t.kind === 'event')) issues.loss('events', 'Spine 事件没有转(Cocos 的动画事件要有脚本里的方法接)')
     })
+    return tracks
+  })
+  // 换剪辑回 setup:别的动画动过、这条动画没有键的属性,补一个停在 prefab 值上的键(见 withRestTracks)
+  const { clips: allTracks, added } = withRestTracks(ownTracks, (path, channel) => restValue(doc, path, channel))
+  if (added > 0) {
+    issues.add('info', 'animation', `补了 ${added} 条停在 setup 上的轨道:一条动画里没有键、别的动画里有键的属性,在这条动画里也打一个 setup 值的键 —— ` +
+      `cc.Animation 换剪辑时没键的属性会留着上一条剪辑的值,不补的话骨骼 / 换图 / 颜色 / 先后会停在上一条动画最后的样子上`)
+  }
+  part.animations.forEach((anim, index) => {
+    const tracks = allTracks[index]!
     const uuid = cocosUuid(`${name}/anim/${anim.name}`)
     clipUuids.push(uuid)
     // 剪辑在 Cocos 里的名字是文件名(资源库按文件名起,`_name` 不算数,实测):文件就叫动画名,`play('idle')` 才对得上。
@@ -741,7 +854,7 @@ export function exportToCocos(input: SkeletonPart, atlas: Atlas, sources: Readon
     const file = `${anim.name.replace(/[\\/:*?"<>|]/g, '_')}.anim`
     files.push({ path: file, content: clipJson({ name: anim.name, duration: Math.max(durationOf(anim), 1 / 60), loop: true, tracks }) })
     files.push({ path: `${file}.meta`, content: animationClipMeta(uuid, anim.name) })
-  }
+  })
   animation(doc, root, clipUuids, clipUuids[0] ?? null, clipUuids.length > 0)
 
   // ── 文件 ──

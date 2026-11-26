@@ -105,18 +105,28 @@ export interface MeshState {
   readonly clippedBy: CocosNode | null
 }
 
+/** 之前播过的一条剪辑,停在 t 时刻 */
+export interface PlayedClip {
+  readonly clip: string
+  readonly t: number
+}
+
+/**
+ * `after`:这条剪辑之前依次播过的剪辑。`cc.Animation` 换剪辑时,新剪辑没有键的属性保持上一条剪辑留下的值 ——
+ * 给了 `after` 就按这个规则算(先叠之前的,再叠现在的);不给是「刚实例化出来就播这一条」。
+ */
 export interface CocosScene {
   readonly root: CocosNode
   readonly nodes: readonly CocosNode[]
   readonly clips: ReadonlyMap<string, CocosClip>
   /** 该时刻画出来的 Sprite / 网格,按先后 */
-  drawnAt(clip: string | null, t: number): DrawnItem[]
+  drawnAt(clip: string | null, t: number, after?: readonly PlayedClip[]): DrawnItem[]
   /** 节点路径 → 世界矩阵 */
-  worldAt(clip: string | null, t: number): Map<string, Affine>
+  worldAt(clip: string | null, t: number, after?: readonly PlayedClip[]): Map<string, Affine>
   /** 每个 AnimatorGoMesh 该时刻的顶点(亮不亮都算) */
-  meshesAt(clip: string | null, t: number): Map<string, MeshState>
+  meshesAt(clip: string | null, t: number, after?: readonly PlayedClip[]): Map<string, MeshState>
   /** 每个 AnimatorGoClip 该时刻的世界多边形(亮不亮都算) */
-  clipPolygonsAt(clip: string | null, t: number): Map<string, { x: number; y: number }[]>
+  clipPolygonsAt(clip: string | null, t: number, after?: readonly PlayedClip[]): Map<string, { x: number; y: number }[]>
   /** 一条轨道指向的节点 / 组件存不存在 */
   resolveTrack(track: ClipTrack): CocosNode | null
 }
@@ -272,9 +282,11 @@ export function loadCocosScene(files: ReadonlyMap<string, string | Uint8Array>, 
     position?: { x?: number; y?: number }; rotation?: number; scale?: { x?: number; y?: number }; active?: boolean; sortingOrder?: number
     color?: [number, number, number, number]; spriteFrame?: string; shapeWeights?: number[]; order?: number; endOrder?: number
   }
-  const overrides = (clipName: string | null, t: number): Map<string, Override> => {
-    const out = new Map<string, Override>()
-    if (clipName === null) return out
+  /**
+   * 一条剪辑在 t 时刻把哪些属性写成了什么,叠在 `out` 上:有键的属性(细到分量)覆盖,没键的原样留着 ——
+   * 引擎就是这么做的,所以先后叠几条剪辑 = 依次播过它们之后的状态
+   */
+  const applyClip = (out: Map<string, Override>, clipName: string, t: number): void => {
     const clip = clips.get(clipName)
     if (clip === undefined) throw new Error(`没有动画 ${clipName}`)
     for (const tr of clip.tracks) {
@@ -285,8 +297,8 @@ export function loadCocosScene(files: ReadonlyMap<string, string | Uint8Array>, 
       const ch = (i: number) => (tr.channels[i]!.length === 0 ? undefined : evaluateRealCurve(tr.channels[i]!, t))
       const colorComp = tr.component === 'cc.Sprite' || tr.component === MESH_CLASS
       if (tr.kind === 'vector' && tr.component === null) {
-        if (tr.property === 'position') o.position = { ...(ch(0) === undefined ? {} : { x: ch(0)! }), ...(ch(1) === undefined ? {} : { y: ch(1)! }) }
-        else if (tr.property === 'scale') o.scale = { ...(ch(0) === undefined ? {} : { x: ch(0)! }), ...(ch(1) === undefined ? {} : { y: ch(1)! }) }
+        if (tr.property === 'position') o.position = { ...o.position, ...(ch(0) === undefined ? {} : { x: ch(0)! }), ...(ch(1) === undefined ? {} : { y: ch(1)! }) }
+        else if (tr.property === 'scale') o.scale = { ...o.scale, ...(ch(0) === undefined ? {} : { x: ch(0)! }), ...(ch(1) === undefined ? {} : { y: ch(1)! }) }
         else if (tr.property === 'eulerAngles') { const z = ch(2); if (z !== undefined) o.rotation = z }
       } else if (tr.kind === 'object' && tr.component === null && tr.property === 'active') {
         o.active = objectAt(tr.objectTimes, tr.objectValues, t) as boolean
@@ -297,12 +309,17 @@ export function loadCocosScene(files: ReadonlyMap<string, string | Uint8Array>, 
       } else if (tr.kind === 'real' && tr.component === CLIP_CLASS && (tr.property === 'order' || tr.property === 'endOrder')) {
         o[tr.property] = evaluateRealCurve(tr.channels[0]!, t)
       } else if (tr.kind === 'color' && colorComp && tr.property === 'color') {
-        const base = node.sprite?.color ?? node.mesh?.color ?? [255, 255, 255, 255]
+        const base = o.color ?? node.sprite?.color ?? node.mesh?.color ?? [255, 255, 255, 255]
         o.color = [ch(0) ?? base[0], ch(1) ?? base[1], ch(2) ?? base[2], ch(3) ?? base[3]]
       } else if (tr.kind === 'realArray' && (tr.component === MESH_CLASS || tr.component === CLIP_CLASS) && tr.property === 'shapeWeights') {
         o.shapeWeights = tr.channels.map((c) => (c.length === 0 ? 0 : evaluateRealCurve(c, t)))
       }
     }
+  }
+  const overrides = (clipName: string | null, t: number, after: readonly PlayedClip[] = []): Map<string, Override> => {
+    const out = new Map<string, Override>()
+    for (const played of after) applyClip(out, played.clip, played.t)
+    if (clipName !== null) applyClip(out, clipName, t)
     return out
   }
 
@@ -329,7 +346,7 @@ export function loadCocosScene(files: ReadonlyMap<string, string | Uint8Array>, 
     visit(root, null)
     return world
   }
-  const worldAt = (clip: string | null, t: number): Map<string, Affine> => worldWith(overrides(clip, t))
+  const worldAt = (clip: string | null, t: number, after?: readonly PlayedClip[]): Map<string, Affine> => worldWith(overrides(clip, t, after))
 
   /** 自己和所有祖先都 active */
   const activeWith = (ov: Map<string, Override>): Map<string, boolean> => {
@@ -364,7 +381,7 @@ export function loadCocosScene(files: ReadonlyMap<string, string | Uint8Array>, 
     for (const n of nodes) if (n.clip !== null) out.set(n.path, skinned(n.clip, ov.get(n.path)?.shapeWeights, world))
     return out
   }
-  const clipPolygonsAt = (clip: string | null, t: number) => { const ov = overrides(clip, t); return clipPolygonsWith(ov, worldWith(ov)) }
+  const clipPolygonsAt = (clip: string | null, t: number, after?: readonly PlayedClip[]) => { const ov = overrides(clip, t, after); return clipPolygonsWith(ov, worldWith(ov)) }
 
   const meshesWith = (ov: Map<string, Override>, world: Map<string, Affine>, active: Map<string, boolean>): Map<string, MeshState> => {
     const out = new Map<string, MeshState>()
@@ -388,10 +405,10 @@ export function loadCocosScene(files: ReadonlyMap<string, string | Uint8Array>, 
     }
     return out
   }
-  const meshesAt = (clip: string | null, t: number) => { const ov = overrides(clip, t); return meshesWith(ov, worldWith(ov), activeWith(ov)) }
+  const meshesAt = (clip: string | null, t: number, after?: readonly PlayedClip[]) => { const ov = overrides(clip, t, after); return meshesWith(ov, worldWith(ov), activeWith(ov)) }
 
-  const drawnAt = (clip: string | null, t: number): DrawnItem[] => {
-    const ov = overrides(clip, t)
+  const drawnAt = (clip: string | null, t: number, after?: readonly PlayedClip[]): DrawnItem[] => {
+    const ov = overrides(clip, t, after)
     const world = worldWith(ov)
     const active = activeWith(ov)
     const meshes = meshesWith(ov, world, active)

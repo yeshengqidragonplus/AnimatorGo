@@ -108,12 +108,22 @@ Spine 的 UpdateRegion 算到 slot 骨骼局部,单影响。
 | deform | 网格 / 遮罩的 `shapeWeights` 一条 RealArrayTrack:每个 shape 一条 RealCurve,打到它的帧上 1、别的帧 0,帧间走 Spine 这帧的曲线(第 11 节) |
 | 事件 | 没转(Cocos 的动画事件要有脚本里的方法接),报 loss |
 
-⚠️ **切动画不回 setup**:`cc.Animation` 换剪辑时,新剪辑没键的属性保持上一条剪辑留下的值(Spine 的 AnimationState 混出时会回 setup)。
-换图 / 绘制顺序 / 颜色的轨道只在有时间轴的动画里写,和 Spine 导出到 Unity 的行为一致;deform 的 shape 权重每条动画都写
-(没有 deform 的写一条全 0),不然上一条动画留下的变形会粘在网格上 —— 这是最显眼的一种。**约束烘出来的骨骼通道也每条动画都写**
-(烘焙时就保证了,见 [CONSTRAINTS.md](CONSTRAINTS.md) 第 3 节):wave 的 `12` 里十根骨骼正好停在 setup 上,不写的话接在别的动画后面播,
-网格被扯出去一截。⚠️ **普通骨骼的时间轴还是只在有键的动画里写** —— 一根骨骼在 A 动画里有键、B 里没有,从 A 切到 B 它留在 A 最后的姿势上
-(wave 的 `bone` 的旋转、`区域1拼图2` 的位移就是)。Unity 靠 Write Defaults、Godot 靠 RESET 轨道兜着,Cocos 没有 —— 还没处理。
+⚠️ **换剪辑回 setup:每条剪辑都给「任何一条剪辑动过的属性」打键**(2026-11-26,`withRestTracks`)。`cc.Animation` 换剪辑时,新剪辑没有键的
+属性保持上一条剪辑留下的值;Spine 的 AnimationState 换动画时,上一条动过、新的没动的属性回到 setup 姿势(Unity 靠 Animator 的 Write Defaults、
+Godot 靠 RESET 轨道做到同样的事,Cocos 没有对应的机制)。之前只有 deform 的 shape 权重和约束烘出来的骨骼通道每条动画都写,别的轨道只在
+有时间轴的动画里写 —— 在真引擎里实测:MX2_cat 先播 `swim` 再切 `idle`,59 个节点里 14 个和直接播 `idle` 不一样,前爪停在游泳时换上的那张图上。
+
+做法:所有剪辑的轨道目标(节点 + 组件 + 属性,position / scale 细到分量)取并集;一条剪辑里自己没有键的,补一个 0 时刻的键,
+**值取 prefab 里的**(prefab 摆的就是 setup:`_lpos` / `_euler` / `_lscale` / `_active`、组件的 `_color` / `_sortingOrder` / `order` / `endOrder`)。
+骨骼、换图(`active`)、颜色、绘制顺序、遮罩的起止都算;只有一条动画的骨架不用补。零脚本,报一条 info(补了几条)。
+代价是每条剪辑多几条只有一个键的轨道:各条动画之间差别越大补得越多,`.anim` 体积 MX2_cat +1.2%、wave +0.5%、Female staff +9.4%、
+BBQ_grill +15%、blackrichwoman +24%(7 条动画补了 323 条)。⚠️ 新加一种轨道时,它的目标要在 `restValue` 里认得出来,认不出导出直接抛。
+
+验证:端到端测试里每个样本查「每条剪辑打了键的属性是同一批」,并按引擎的规则(`cocosEval` 的 `after`:没键的属性沿用上一条的值)把每条剪辑
+接在前后两条后面播、和单独播比,位置 / 显隐 / 换图 / 颜色 / 先后 / 遮罩全等;关掉补轨道 15 条里 14 条失败。**真引擎里**(Web 探针,页面里用
+`anim.play` 真切剪辑、等两帧再读每个节点的位置 / 旋转 / 缩放 / active / 颜色 / sortingOrder / 遮罩起止 / shape 权重):MX2_cat、BBQ_grill、
+Easter_card、customer_1、Unity → Cocos 的 MX2_cat、wave(14 条动画,每条接在前一条后面)、blackrichwoman(7 条动画,42 种先后全试)——
+播完 A 切 B 和新场景里直接播 B,逐节点 0 个不同。
 
 **曲线**(`src/cocos/curve.ts`):`RealKeyframeValue` 的 `interpolationMode` 管这一帧到下一帧那段 —— LINEAR / CONSTANT(阶梯)/ CUBIC。
 三次段由本帧的 `rightTangent` + `rightTangentWeight` 和下一帧的 `leftTangent` + `leftTangentWeight` 决定,
