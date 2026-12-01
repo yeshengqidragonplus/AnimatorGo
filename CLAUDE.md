@@ -124,7 +124,7 @@ SkinnedMeshRenderer 用 `AnimatorGoMaskedMesh`(同样两个属性,默认值就�
 ⚠️ Linear 工程里所有混合(含 normal)都在线性空间做,和 Spine / Godot 的 gamma 空间不同,半透明叠加偏亮 —— 是工程设置,不归导出管。
 详见 [docs/UNITY-2D.md](docs/UNITY-2D.md) 第 18 节。
 
-导出成 Unity 的 VAT(顶点动画贴图:一张网格 + 一张数据贴图,一次绘制,CPU 不算骨骼;只能播不能改):
+导出成 Unity 的 VAT(顶点动画贴图:一张网格 + 一张数据贴图,CPU 不算骨骼;没有 multiply / screen 的角色一次绘制;只能播不能改):
 
 ```bash
 pnpm vat <骨架文件或目录> [--out 目录] [--ppu 100] [--atlas 图集] [--rp urp|builtin] [--skin 皮肤] [--fps 30] [--dry-run]
@@ -135,11 +135,17 @@ pnpm vat <骨架文件或目录> [--out 目录] [--ppu 100] [--atlas 图集] [--
 (约束、非默认继承、斜切、任意多根骨骼、deform 都精确),每条动画按 fps 均匀重采样。数据贴图是 RGBA32:顶点像素 = x 15 位 + 「不插值」1 位 + y 16 位,
 部件像素 = 颜色,**全 0 表示这一帧没挂这张图**(挂着但透明的不是全 0,两种不能混)。绘制顺序 = 网格里三角形的先后,会挪位的 slot
 在网格里排几份、每一刻只亮一份(`layersOf`,公共超序列);阶梯跳变的顶点标「不插值」;additive 靠预乘颜色 + alpha 写 0 和 normal 同一次绘制。
-clipping、multiply / screen 表达不了(报 loss);一个 VAT 一套皮肤。⚠️ 着色器和 `vatEval.ts`(测试用的 TypeScript 版)是同一套算法,改一边要改另一边。
+**multiply / screen**:混合因子是渲染状态、一次绘制只能有一组,所以混合方式每换一次另起一段子网格、一段一个材质(`_SrcBlend` / `_DstBlend`,
+取 Spine 的),有它们的角色是几次绘制(导出时报几次);别想着并进同一次绘制 —— 要底色逐通道乘,真实骨架里的 multiply 图都是带颜色的。
+**clipping 遮罩在着色器里裁**(`vatClip.ts`,不走模板缓冲,还在同一次绘制里):多边形拆成凸块(≤ 16 个顶点)也烘进数据贴图,被遮的部件每个凸块
+排一份几何,顶点着色器算到每条边的有向距离、片元里 `clip`;谁被裁跟着当时的绘制顺序和遮罩挂没挂着走;拆法能沿用上一帧的就沿用(两帧之间
+才能插值)。⚠️ **每一帧的取样时刻比整点晚 0.1 毫秒**(`VAT_SAMPLE_NUDGE`):整帧上的键存成 float32 后可能比整点晚一丁点,在整点取样的话
+换图 / 绘制顺序平白晚一帧(实测 BBQ_grill 差出一万多个像素)。一个 VAT 一套皮肤。⚠️ 着色器和 `vatEval.ts`(测试用的 TypeScript 版)是同一套算法,改一边要改另一边。
 ⚠️ URP 里自己声明的采样器不能叫 `sampler_PointClamp`(URP 声明过);`SRGBToLinear` 要另外 include `Color.hlsl`;数据贴图的 `.meta` 必须
 线性、不压缩、Point、`alphaIsTransparency: 0`。验证用 `tools/unity/AnimatorGoRenderVat.cs`:VAT 和正常动画的 prefab 同一个相机各渲一张逐像素比
-(⚠️ 两个角色各放一层、相机切 cullingMask,不能靠开关物体轮流渲 —— Animator 一关一开状态就丢)。GPU Instancing 实际合没合批没验到
-(batchmode 里 `UnityStats` 是 0)。详见 [docs/VAT.md](docs/VAT.md)。
+(⚠️ 两个角色各放一层、相机切 cullingMask,不能靠开关物体轮流渲 —— Animator 一关一开状态就丢;取样时刻对到 VAT 的帧上再往里挪十分之一帧);
+同一个文件里的 `CompileShaders` 把两个着色器按 D3D11 / GLES3 / Vulkan / Metal 各交叉编译一遍(改了着色器跑一下,手机上实跑不了时至少知道编得过)。
+GPU Instancing 实际合没合批没验到(batchmode 里 `UnityStats` 是 0),手机没实跑。详见 [docs/VAT.md](docs/VAT.md)。
 
 导出到 Godot 4(Godot 4.7 原生节点 + AnimationPlayer,零运行时脚本):
 

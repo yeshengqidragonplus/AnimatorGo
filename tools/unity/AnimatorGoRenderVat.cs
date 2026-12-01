@@ -76,8 +76,10 @@ public static class AnimatorGoRenderVat
             MethodInfo sample = vat.GetType().GetMethod("Sample");
             var so = new SerializedObject(vat);
             SerializedProperty clips = so.FindProperty("clips");
-            Debug.Log($"AnimatorGo VAT:{prefabName} 网格 {vatRoot.GetComponent<MeshFilter>().sharedMesh.vertexCount} 个顶点,{clips.arraySize} 条动画," +
-                $"着色器 {renderer.sharedMaterial.shader.name}(supported={renderer.sharedMaterial.shader.isSupported}),包围盒 {renderer.bounds}");
+            Mesh vatMesh = vatRoot.GetComponent<MeshFilter>().sharedMesh;
+            Debug.Log($"AnimatorGo VAT:{prefabName} 网格 {vatMesh.vertexCount} 个顶点、{vatMesh.subMeshCount} 段子网格、{renderer.sharedMaterials.Length} 个材质槽," +
+                $"{clips.arraySize} 条动画,着色器 {renderer.sharedMaterial.shader.name}(supported={renderer.sharedMaterial.shader.isSupported})," +
+                $"关键字 [{string.Join(" ", renderer.sharedMaterial.shaderKeywords)}],包围盒 {renderer.bounds}");
 
             // 相机按 VAT 网格的包围盒固定
             Bounds b = renderer.bounds;
@@ -96,6 +98,7 @@ public static class AnimatorGoRenderVat
                     SerializedProperty clip = clips.GetArrayElementAtIndex(k);
                     string clipName = clip.FindPropertyRelative("name").stringValue;
                     float duration = clip.FindPropertyRelative("duration").floatValue;
+                    int intervals = clip.FindPropertyRelative("intervals").intValue;
                     if (clipFilter.Length > 0 && !clipFilter.Contains(clipName)) continue;
 
                     // 每条动画换一个干净的实例(和 AnimatorGoRender 一样),免得上一条动画的状态带进来
@@ -113,7 +116,10 @@ public static class AnimatorGoRenderVat
                     {
                         for (int i = 0; i < steps; i++)
                         {
-                            float t = duration * i / steps;
+                            // 取样时刻对到 VAT 的帧上、再往帧里挪十分之一帧(30 fps 下 3 毫秒)。VAT 是按帧重采样的:阶梯键 / 换图在两帧之间
+                            // 发生的,VAT 到下一帧才变(差不到一帧,是它本来的样子),拿帧中间的时刻比等于在比这个;而正好踩在帧上的时刻,
+                            // 两边各自的浮点舍入可能一个落在这一帧、一个落在上一帧,正常动画那边有的键还特意挪了 1 毫秒
+                            float t = intervals > 0 ? (float)(duration * (Math.Round((double)intervals * i / steps) + 0.1) / intervals) : 0f;
                             string stem = Path.Combine(outDir, $"{name}_{Safe(clipName)}_{i}");
 
                             sample.Invoke(vat, new object[] { clipName, t });
@@ -127,13 +133,14 @@ public static class AnimatorGoRenderVat
                             Shader builtin = Environment.GetEnvironmentVariable("ANIMATORGO_RENDER_BUILTIN") == "1" ? Shader.Find("AnimatorGo/Vat (Built-in)") : null;
                             if (builtin != null)
                             {
-                                Material original = renderer.sharedMaterial;
-                                var swapped = new Material(original) { shader = builtin };
-                                renderer.sharedMaterial = swapped;
+                                // 每段子网格一个材质(multiply / screen 各自一段),都换;属性和关键字跟着材质拷过去
+                                Material[] originals = renderer.sharedMaterials;
+                                Material[] swapped = originals.Select(m => new Material(m) { shader = builtin }).ToArray();
+                                renderer.sharedMaterials = swapped;
                                 cam.Render();
                                 File.WriteAllBytes(stem + "_vatbuiltin.png", ReadPng(rt));
-                                renderer.sharedMaterial = original;
-                                UnityEngine.Object.DestroyImmediate(swapped);
+                                renderer.sharedMaterials = originals;
+                                foreach (Material m in swapped) UnityEngine.Object.DestroyImmediate(m);
                                 written++;
                             }
 
@@ -170,6 +177,59 @@ public static class AnimatorGoRenderVat
         cam.targetTexture = null;
         rt.Release();
         Debug.Log($"AnimatorGo VAT 渲染:写了 {written} 张到 {outDir}");
+    }
+
+    /// <summary>
+    /// 把两个 VAT 着色器按手机上的图形接口(GLES3 / Vulkan / Metal)和本机的 D3D11 各交叉编译一遍,每种关键字组合都编,
+    /// 报编不编得过。手机上实跑不了的时候,至少知道着色器在那边不会是粉红的 —— 顶点着色器里取贴图、循环、局部数组这些,
+    /// 各家编译器挑的地方不一样。只验「编得过」,不验「画得对」。
+    /// 批处理:Unity.exe -batchmode -quit -projectPath 工程 -executeMethod AnimatorGoRenderVat.CompileShaders -logFile 日志
+    /// </summary>
+    [MenuItem("Tools/AnimatorGo/VAT 着色器按各平台编译一遍")]
+    public static void CompileShaders()
+    {
+        var platforms = new (UnityEditor.Rendering.ShaderCompilerPlatform api, BuildTarget target)[]
+        {
+            (UnityEditor.Rendering.ShaderCompilerPlatform.D3D, BuildTarget.StandaloneWindows64),
+            (UnityEditor.Rendering.ShaderCompilerPlatform.GLES3x, BuildTarget.Android),
+            (UnityEditor.Rendering.ShaderCompilerPlatform.Vulkan, BuildTarget.Android),
+            (UnityEditor.Rendering.ShaderCompilerPlatform.Metal, BuildTarget.iOS),
+        };
+        string[][] keywordSets =
+        {
+            new string[0],
+            new[] { "_VAT_CLIP" },
+            new[] { "_VAT_MULTI_PAGE" },
+            new[] { "_VAT_CLIP", "_VAT_MULTI_PAGE" },
+            new[] { "_VAT_CLIP", "INSTANCING_ON" },
+        };
+        int failed = 0, compiled = 0;
+        foreach (string shaderName in new[] { "AnimatorGo/Vat", "AnimatorGo/Vat (Built-in)" })
+        {
+            Shader shader = Shader.Find(shaderName);
+            if (shader == null)
+            {
+                Debug.Log($"AnimatorGo VAT 着色器:工程里没有 {shaderName},跳过");
+                continue;
+            }
+            ShaderData.Pass pass = ShaderUtil.GetShaderData(shader).GetSubshader(0).GetPass(0);
+            foreach (var platform in platforms)
+            {
+                foreach (string[] keywords in keywordSets)
+                {
+                    foreach (UnityEditor.Rendering.ShaderType stage in new[] { UnityEditor.Rendering.ShaderType.Vertex, UnityEditor.Rendering.ShaderType.Fragment })
+                    {
+                        ShaderData.VariantCompileInfo info = pass.CompileVariant(stage, keywords, platform.api, platform.target);
+                        compiled++;
+                        string errors = string.Join(" | ", info.Messages.Where(m => m.severity == UnityEditor.Rendering.ShaderCompilerMessageSeverity.Error).Select(m => $"{m.message}({m.line} 行)"));
+                        if (info.Success && errors.Length == 0) continue;
+                        failed++;
+                        Debug.LogError($"AnimatorGo VAT 着色器:{shaderName} 在 {platform.api} 上编不过({stage},关键字 [{string.Join(" ", keywords)}]):{errors}");
+                    }
+                }
+            }
+        }
+        Debug.Log($"AnimatorGo VAT 着色器:编了 {compiled} 个变体,{failed} 个编不过");
     }
 
     /// 摆 count 个实例,各播各的动画、各在各的进度上,渲一张;报这一帧的批次数

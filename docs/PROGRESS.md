@@ -359,9 +359,10 @@ VAT(GPU 顶点动画贴图)是终局、以后做。** 两个出口现在都有�
 2. `.skel` 里往返验不出的区域:path 约束里同类型字段的语义顺序(字节布局已由 99 个真实文件确认,
    见 [SPINE-BINARY.md](SPINE-BINARY.md) 第 9 节)
 3. ~~**VAT 出口**~~ 已做(2026-12-01):`pnpm vat`(Spine 直出)和 `pnpm from-unity --to vat`(Unity 的正常动画烘焙),同一个烘焙器。
-   一张网格 + 一张数据贴图、一次绘制,CPU 不算骨骼;约束 / 非默认继承 / 斜切 / 任意多根骨骼 / deform 都精确。真 Unity 里和正常动画
-   逐像素比过(MX2_cat、blackrichwoman、BBQ_grill 平均不到 100 个像素不同)。clipping、multiply / screen 表达不了(报 loss);
-   ⚠️ GPU Instancing 实际合没合批、真正的内置管线工程、手机上都还没验。见 [VAT.md](VAT.md)
+   一张网格 + 一张数据贴图,CPU 不算骨骼;约束 / 非默认继承 / 斜切 / 任意多根骨骼 / deform 都精确。真 Unity 里和正常动画
+   逐像素比过(MX2_cat、blackrichwoman、BBQ_grill 平均不到 100 个像素不同)。clipping 遮罩、multiply / screen 同一天补上了
+   (遮罩在着色器里裁,还是一次绘制;multiply / screen 各自一段子网格,多几次绘制)。
+   ⚠️ GPU Instancing 实际合没合批、真正的内置管线工程都还没验;手机只把着色器交叉编译过,没实跑。见 [VAT.md](VAT.md)
 
 4. ~~`pnpm convert` 3.8 → 4.1 的旋转~~ 已做(2026-11-15),两个方向都改了,见下文「版本转换的 rotate」。做的时候带出来两条降级方向的缺口:
    - ~~`pnpm convert --to 3.8` 不转图集~~ 已做(2026-11-15),见下文「降级转图集」
@@ -388,24 +389,37 @@ VAT(GPU 顶点动画贴图)是终局、以后做。** 两个出口现在都有�
 `pnpm vat <骨架>`(Spine 直出)和 `pnpm from-unity <Unity 角色目录> --to vat`(Unity 的正常动画烘焙)。全文见 [VAT.md](VAT.md)。
 
 - **产物**(`<名字>_vat/`):一张网格 `.asset` + 一张数据贴图 + 重新烘的图集 + 一个材质 + 一个 prefab(MeshFilter + MeshRenderer +
-  `AnimatorGoVat`)。整个角色一次绘制,CPU 不算骨骼、不跑 Animator;播放脚本没有 Update,只在换动画时写一次 MaterialPropertyBlock
+  `AnimatorGoVat`)。没有 multiply / screen 的角色整个一次绘制,CPU 不算骨骼、不跑 Animator;播放脚本没有 Update,只在换动画时写一次 MaterialPropertyBlock
 - **烘的是求值器算出的最终顶点位置**(`spine-convert/unity/vat.ts`),所以正常动画路线上要近似的东西这里都精确:约束、非默认继承、
   斜切、每顶点任意多根骨骼、deform。两个来源走同一个烘焙器 —— Unity 的那条是「读成中转模型 → 烘」,和 `--to godot|cocos` 同一个入口
 - **绘制顺序**靠网格里三角形的先后;会挪位的 slot 在网格里排几份、每一刻只亮一份(`layersOf`,各帧顺序的公共超序列)。
   阶梯跳变的顶点在数据里标「不插值」;additive 和 normal 同一次绘制(预乘颜色,alpha 写 0)
-- **表达不了的**(报 loss):clipping 遮罩;multiply / screen(按 normal 画);一个 VAT 只有一套皮肤;动画之间不能过渡、
-  运行时没有骨骼(挂点跟不了)、事件不转
+- **做不到的**:一个 VAT 只有一套皮肤;动画之间不能过渡、运行时没有骨骼(挂点跟不了)、事件不转
 
-**验证**:`vatEval.ts` 是着色器的 TypeScript 版,端到端测试把写出的网格和数据贴图读回来按它算顶点 / 颜色 / 画了哪些 / 先后,
-和 Spine 求值逐帧比(8 个样本 + 合成用例,0.25 像素 / 1 个灰阶以内)。真 Unity 里(URP,batchmode)用
-`tools/unity/AnimatorGoRenderVat.cs` 把 VAT 和正常动画的 prefab 同一个相机各渲一张逐像素比(720×720,差 48 个灰阶以上才算):
-MX2_cat 平均 26 个像素、blackrichwoman 27、BBQ_grill 62、Unity 读回来再烘的 MX2_cat 43。
-wave 平均差 9750 个(形状对得上,差在正常动画那边已知的损失上:影子的透明度动画、每顶点截成 4 根骨骼);Easter_card 差得多,
-是预期的(遮罩不转、multiply 按 normal)。
-64 个实例各播各的动画、各在各的进度上,渲出来是对的。
+**clipping 遮罩和 multiply / screen(同一天补上,用户提的)**:
 
-⚠️ **没验到的**:GPU Instancing 实际合没合批(batchmode 里 `UnityStats` 全是 0,只确认了材质开着 instancing、渲染结果对);
-内置管线的着色器只在 URP 工程里跑过(和 URP 的那个逐像素一致),没在真正的内置管线工程里跑;没上过手机(GLES / Vulkan)。
+- **multiply / screen**:混合因子是渲染状态,一次绘制只能有一组 —— 按绘制顺序排好后混合方式每换一次另起一段子网格、一段一个材质
+  (混合因子取 Spine 的)。结果是精确的,代价是多几次绘制:Easter_card 7 次,1+4Title / hot_air_balloon 3 次,导出时报。
+  先摸了底才定的:想过「multiply 的图是灰的就能并进同一次绘制」,真实骨架里 7 个 multiply 的 slot 没有一个是纯灰的,没做
+- **遮罩在着色器里裁**(`vatClip.ts`),不走模板缓冲,还在同一次绘制里:多边形拆成凸块(每块最多 16 个顶点)也烘进数据贴图,被遮的部件
+  每个凸块排一份几何,顶点着色器算到每条边的有向距离、片元里在外面的丢掉。谁被裁跟着当时的绘制顺序和遮罩挂没挂着走(正常动画那边
+  只能按 setup 的范围);多边形跟着骨骼、deform 动。摸底的 14 个遮罩 11 个是凸的(一块,不用多排几何)
+- **顺带修了烘焙的取样时刻**:每一帧比整点晚 0.1 毫秒取(`VAT_SAMPLE_NUDGE`)。整帧上的键存成 float32 后可能比整点晚一丁点,
+  在整点取样的话换图 / 绘制顺序平白晚一帧。是这次在 Unity 里比图比出来的:BBQ_grill 逐帧换图的烟有的帧画的是上一帧的图
+  (差 15073 个像素),改完 158
+
+**验证**:`vatEval.ts` 是着色器的 TypeScript 版,端到端测试把写出的网格和数据贴图读回来按它算顶点 / 颜色 / 画了哪些 / 先后 / 混合 /
+被遮罩裁剩的范围,和 Spine 求值逐帧比(12 个样本 + 合成用例,71 条,0.25 像素 / 1 个灰阶以内)。真 Unity 里(URP,batchmode)用
+`tools/unity/AnimatorGoRenderVat.cs` 把 VAT 和正常动画的 prefab 同一个相机各渲一张逐像素比(720×720,差 48 个灰阶以上才算,平均):
+Easter_card(遮罩 + multiply)8 个像素 —— 补上之前是 82106;1+4Title(带颜色的 multiply)22;Order_Collect(遮罩 + 绘制顺序)29;
+MX2_cat 32;blackrichwoman 32;BBQ_grill 62;CardBundle_interface(凹遮罩拆成 4 块)300,都在物体边缘,块与块之间没有缝。
+race_haibao 561、hot_air_balloon 2042、wave 8703:差在正常动画那边已知的损失上(丢掉的颜色动画、每顶点截成 4 根骨骼、影子的透明度动画)。
+内置管线的着色器和 URP 的逐像素一样(204 帧里 0 个像素超阈值)。两个着色器按 D3D11 / GLES3 / Vulkan / Metal 交叉编译,80 个变体都编得过
+(`AnimatorGoRenderVat.CompileShaders`;这个检查本身用一个故意塞进去的错验过)。64 个实例各播各的,渲出来是对的(分段之前验的)。
+
+⚠️ **没验到的**:GPU Instancing 实际合没合批(batchmode 里 `UnityStats` 全是 0,只确认了材质开着 instancing、渲染结果对;
+分成几段的角色按排序规则推合不了,也没验);内置管线的着色器只在 URP 工程里跑过,没在真正的内置管线工程里跑;
+手机(GLES / Vulkan / Metal)只交叉编译过,没实跑。
 
 ### ✅ 降级:位移 / 缩放 / 斜切的曲线,单轴时间轴,约束的 mix 时间轴(2026-11-18)
 
