@@ -82,7 +82,7 @@ VAT 动画,这是我们最终目标。眼下先做正常动画,以后再考虑 V
 | 出口 | 是什么 | 状态 |
 |---|---|---|
 | **正常动画** | Unity 原生骨骼:Transform + `Animator` + `.anim`,可在 Unity 里编辑 | **现在做** |
-| **VAT**(Vertex Animation Texture) | 每帧每顶点的最终位置烘进贴图,shader 按帧号取;只播放,不可编辑 | 终局,以后做 |
+| **VAT**(Vertex Animation Texture) | 每帧每顶点的最终位置烘进贴图,shader 按帧号取;只播放,不可编辑 | 终局;2026-12-01 做了,见 [VAT.md](VAT.md) |
 
 两条路线的关系:
 

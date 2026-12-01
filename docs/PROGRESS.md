@@ -1,4 +1,4 @@
-# 开发进度与交接(2026-11-15)
+# 开发进度与交接(2026-12-01)
 
 ## 产品定位
 
@@ -346,7 +346,7 @@ Unity batchmode 自检 + `angry` 三套皮肤各渲两帧肉眼看(见下)。
 ## 未完成
 
 路线已定(2026-09-09,见 [DECISIONS.md](DECISIONS.md)):**Spine → Unity 先做正常动画,
-VAT(GPU 顶点动画贴图)是终局、以后做。** 下面按依赖顺序:
+VAT(GPU 顶点动画贴图)是终局、以后做。** 两个出口现在都有了(VAT 2026-12-01 做完)。下面按依赖顺序:
 
 1. ~~**Cocos 的收尾**~~ 收完了(2026-11-14)。
    ~~像素级和 Unity 的渲染工具逐帧比~~ **不做**(2026-11-14 用户定):要防的东西已经被端到端测试(按引擎规则读回来和 Spine 逐点比)
@@ -358,8 +358,10 @@ VAT(GPU 顶点动画贴图)是终局、以后做。** 下面按依赖顺序:
    ~~Cocos 原生节点 + 动画剪辑,等用户装好 Cocos Creator 再开始~~ 已开始(2026-11-03)
 2. `.skel` 里往返验不出的区域:path 约束里同类型字段的语义顺序(字节布局已由 99 个真实文件确认,
    见 [SPINE-BINARY.md](SPINE-BINARY.md) 第 9 节)
-3. **VAT 出口** —— 极限性能时才需要。来源有两个:Spine 直出,以及 Unity 正常动画烘焙。
-   求值器按「(数据, 时间) → 顶点数组」设计,让两边共用
+3. ~~**VAT 出口**~~ 已做(2026-12-01):`pnpm vat`(Spine 直出)和 `pnpm from-unity --to vat`(Unity 的正常动画烘焙),同一个烘焙器。
+   一张网格 + 一张数据贴图、一次绘制,CPU 不算骨骼;约束 / 非默认继承 / 斜切 / 任意多根骨骼 / deform 都精确。真 Unity 里和正常动画
+   逐像素比过(MX2_cat、blackrichwoman、BBQ_grill 平均不到 100 个像素不同)。clipping、multiply / screen 表达不了(报 loss);
+   ⚠️ GPU Instancing 实际合没合批、真正的内置管线工程、手机上都还没验。见 [VAT.md](VAT.md)
 
 4. ~~`pnpm convert` 3.8 → 4.1 的旋转~~ 已做(2026-11-15),两个方向都改了,见下文「版本转换的 rotate」。做的时候带出来两条降级方向的缺口:
    - ~~`pnpm convert --to 3.8` 不转图集~~ 已做(2026-11-15),见下文「降级转图集」
@@ -380,6 +382,30 @@ VAT(GPU 顶点动画贴图)是终局、以后做。** 下面按依赖顺序:
 ~~工程 Quality 的 Skin Weights 没读~~ 已做(2026-10-08):导出时逐档查,截到走 SkinnedMeshRenderer 的网格就报。
 ~~Godot 导出~~ 中转模型 → Godot 已做完(2026-09-28),见下文。
 ~~Unity 产物 → 中转模型~~ 已做完(2026-10-08),接上 Godot 写出器就是 Unity → Godot,见下文。
+
+### ✅ VAT 出口(2026-12-01)
+
+`pnpm vat <骨架>`(Spine 直出)和 `pnpm from-unity <Unity 角色目录> --to vat`(Unity 的正常动画烘焙)。全文见 [VAT.md](VAT.md)。
+
+- **产物**(`<名字>_vat/`):一张网格 `.asset` + 一张数据贴图 + 重新烘的图集 + 一个材质 + 一个 prefab(MeshFilter + MeshRenderer +
+  `AnimatorGoVat`)。整个角色一次绘制,CPU 不算骨骼、不跑 Animator;播放脚本没有 Update,只在换动画时写一次 MaterialPropertyBlock
+- **烘的是求值器算出的最终顶点位置**(`spine-convert/unity/vat.ts`),所以正常动画路线上要近似的东西这里都精确:约束、非默认继承、
+  斜切、每顶点任意多根骨骼、deform。两个来源走同一个烘焙器 —— Unity 的那条是「读成中转模型 → 烘」,和 `--to godot|cocos` 同一个入口
+- **绘制顺序**靠网格里三角形的先后;会挪位的 slot 在网格里排几份、每一刻只亮一份(`layersOf`,各帧顺序的公共超序列)。
+  阶梯跳变的顶点在数据里标「不插值」;additive 和 normal 同一次绘制(预乘颜色,alpha 写 0)
+- **表达不了的**(报 loss):clipping 遮罩;multiply / screen(按 normal 画);一个 VAT 只有一套皮肤;动画之间不能过渡、
+  运行时没有骨骼(挂点跟不了)、事件不转
+
+**验证**:`vatEval.ts` 是着色器的 TypeScript 版,端到端测试把写出的网格和数据贴图读回来按它算顶点 / 颜色 / 画了哪些 / 先后,
+和 Spine 求值逐帧比(8 个样本 + 合成用例,0.25 像素 / 1 个灰阶以内)。真 Unity 里(URP,batchmode)用
+`tools/unity/AnimatorGoRenderVat.cs` 把 VAT 和正常动画的 prefab 同一个相机各渲一张逐像素比(720×720,差 48 个灰阶以上才算):
+MX2_cat 平均 26 个像素、blackrichwoman 27、BBQ_grill 62、Unity 读回来再烘的 MX2_cat 43。
+wave 平均差 9750 个(形状对得上,差在正常动画那边已知的损失上:影子的透明度动画、每顶点截成 4 根骨骼);Easter_card 差得多,
+是预期的(遮罩不转、multiply 按 normal)。
+64 个实例各播各的动画、各在各的进度上,渲出来是对的。
+
+⚠️ **没验到的**:GPU Instancing 实际合没合批(batchmode 里 `UnityStats` 全是 0,只确认了材质开着 instancing、渲染结果对);
+内置管线的着色器只在 URP 工程里跑过(和 URP 的那个逐像素一致),没在真正的内置管线工程里跑;没上过手机(GLES / Vulkan)。
 
 ### ✅ 降级:位移 / 缩放 / 斜切的曲线,单轴时间轴,约束的 mix 时间轴(2026-11-18)
 

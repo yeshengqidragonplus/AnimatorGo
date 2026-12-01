@@ -1,6 +1,5 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { collectSkeletons, findAtlas, loadAtlas, readSkeleton, stemOf } from './skeletonInputs.ts'
 import { describeClashes, planOutputNames, skeletonContentKey } from './outputNames.ts'
 import { exportToUnity } from '../spine-convert/unity/export.ts'
@@ -9,6 +8,7 @@ import type { ConversionIssue } from '../spine-convert/types.ts'
 import { parseQualitySkinWeights, skinWeightsLabel, type QualityLevel } from '../unity/qualitySettings.ts'
 import type { ColorSpace } from '../unity/colorSpace.ts'
 import { detectColorSpace } from './unityDir.ts'
+import { detectRenderPipeline, findUnityProject, installRuntime } from './unityOutput.ts'
 
 /**
  * Spine → Unity 2D Animation 的命令行入口。
@@ -98,58 +98,6 @@ function parseArgs(argv: readonly string[]): Options | string {
     skins,
     colorSpace: colorSpace as ColorSpace | null,
   }
-}
-
-/** 输出目录所在的 Unity 工程根(有 Packages/manifest.json 的那层);不在工程里返回 null */
-function findUnityProject(outDir: string): string | null {
-  let dir = resolve(outDir)
-  for (let up = 0; up < 12; up++) {
-    if (existsSync(join(dir, 'Packages', 'manifest.json'))) return dir
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  return null
-}
-
-/**
- * 共用的运行时文件(带脚本模式的 AnimatorGoSkins.cs、混合模式和被遮罩遮住的 SkinnedMeshRenderer 用的着色器),随产物拷进工程
- * **一次**(放在输出目录下 AnimatorGoRuntime/,不放每个骨架目录 —— 同一个类出现两次就编译不过,同一个 GUID 出现两次
- * Unity 会改掉一个)。`.meta` 带固定 GUID,prefab / 材质靠它认。内容没变就不碰
- */
-function installRuntime(outDir: string, names: readonly string[]): string {
-  const src = fileURLToPath(new URL('../../tools/unity/runtime/', import.meta.url))
-  const dir = join(outDir, 'AnimatorGoRuntime')
-  mkdirSync(dir, { recursive: true })
-  for (const file of names.flatMap((n) => [n, `${n}.meta`])) {
-    const target = join(dir, file)
-    if (existsSync(target) && readFileSync(target).equals(readFileSync(join(src, file)))) continue
-    copyFileSync(join(src, file), target)
-  }
-  return dir
-}
-
-/**
- * 从输出目录往上找 Unity 工程,看它用的是哪套渲染管线。
- *
- * ⚠️ **两套管线的默认 sprite 材质不是同一个**,给错了整个角色是粉红的。
- * 输出目录通常就在 `Assets/` 下面,所以往上走能找到 `Packages/manifest.json`。
- * 找不到就按内置管线 —— 那是 Unity 的默认。
- */
-function detectRenderPipeline(outDir: string): { pipeline: RenderPipeline; from: string | null } {
-  let dir = resolve(outDir)
-  for (let up = 0; up < 12; up++) {
-    const manifest = join(dir, 'Packages', 'manifest.json')
-    if (existsSync(manifest)) {
-      const text = readFileSync(manifest, 'utf8')
-      const urp = text.includes('com.unity.render-pipelines.universal')
-      return { pipeline: urp ? 'urp' : 'builtin', from: manifest }
-    }
-    const parent = dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  return { pipeline: 'builtin', from: null }
 }
 
 /** 输出目录所在工程的 Quality 各档 Skin Weights;不在工程里返回 null */

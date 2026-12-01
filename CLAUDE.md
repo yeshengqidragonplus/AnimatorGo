@@ -13,8 +13,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 1. **正常动画**(现在做):Unity 原生骨骼 + `Animator` + `.anim`,**在 Unity 里可编辑** —— 这是初心,
    「没有 Spine license 的人也能改」。deform 顶点动画用 `SkinnedMeshRenderer` + Blend Shape 解,
    **只有需要的网格走它**(deform / 非刚性 / 缩放不一致),其余保持 SpriteSkin,已验证的效果不动
-2. **VAT**(终局,以后做):顶点位置烘进贴图、shader 取,只播放不可编辑,极限性能时用。
-   来源既可以是 Spine,也可以是 Unity 正常动画 —— 它是正常动画的下游烘焙,不是平行管线
+2. **VAT**(2026-12-01 做了,`pnpm vat` / `pnpm from-unity --to vat`):顶点位置烘进贴图、shader 取,只播放不可编辑,极限性能时用。
+   来源既可以是 Spine,也可以是 Unity 正常动画 —— 它是正常动画的下游烘焙,不是平行管线。见 [docs/VAT.md](docs/VAT.md)
 
 **不要拿 VAT 当正常动画路线上表达力缺口的逃生口。** 理由见 [docs/DECISIONS.md](docs/DECISIONS.md)。
 
@@ -124,6 +124,23 @@ SkinnedMeshRenderer 用 `AnimatorGoMaskedMesh`(同样两个属性,默认值就�
 ⚠️ Linear 工程里所有混合(含 normal)都在线性空间做,和 Spine / Godot 的 gamma 空间不同,半透明叠加偏亮 —— 是工程设置,不归导出管。
 详见 [docs/UNITY-2D.md](docs/UNITY-2D.md) 第 18 节。
 
+导出成 Unity 的 VAT(顶点动画贴图:一张网格 + 一张数据贴图,一次绘制,CPU 不算骨骼;只能播不能改):
+
+```bash
+pnpm vat <骨架文件或目录> [--out 目录] [--ppu 100] [--atlas 图集] [--rp urp|builtin] [--skin 皮肤] [--fps 30] [--dry-run]
+```
+
+产物在 `<名字>_vat/`(和 `pnpm unity` 的 `<名字>/` 可以同目录),着色器 `AnimatorGoVat.shader` / `AnimatorGoVatBuiltin.shader` 和播放脚本
+`AnimatorGoVat.cs`(没有 Update,只在换动画时写 MaterialPropertyBlock)拷到 `AnimatorGoRuntime/`。烘的是求值器算出的**最终顶点位置**
+(约束、非默认继承、斜切、任意多根骨骼、deform 都精确),每条动画按 fps 均匀重采样。数据贴图是 RGBA32:顶点像素 = x 15 位 + 「不插值」1 位 + y 16 位,
+部件像素 = 颜色,**全 0 表示这一帧没挂这张图**(挂着但透明的不是全 0,两种不能混)。绘制顺序 = 网格里三角形的先后,会挪位的 slot
+在网格里排几份、每一刻只亮一份(`layersOf`,公共超序列);阶梯跳变的顶点标「不插值」;additive 靠预乘颜色 + alpha 写 0 和 normal 同一次绘制。
+clipping、multiply / screen 表达不了(报 loss);一个 VAT 一套皮肤。⚠️ 着色器和 `vatEval.ts`(测试用的 TypeScript 版)是同一套算法,改一边要改另一边。
+⚠️ URP 里自己声明的采样器不能叫 `sampler_PointClamp`(URP 声明过);`SRGBToLinear` 要另外 include `Color.hlsl`;数据贴图的 `.meta` 必须
+线性、不压缩、Point、`alphaIsTransparency: 0`。验证用 `tools/unity/AnimatorGoRenderVat.cs`:VAT 和正常动画的 prefab 同一个相机各渲一张逐像素比
+(⚠️ 两个角色各放一层、相机切 cullingMask,不能靠开关物体轮流渲 —— Animator 一关一开状态就丢)。GPU Instancing 实际合没合批没验到
+(batchmode 里 `UnityStats` 是 0)。详见 [docs/VAT.md](docs/VAT.md)。
+
 导出到 Godot 4(Godot 4.7 原生节点 + AnimationPlayer,零运行时脚本):
 
 ```bash
@@ -187,7 +204,7 @@ collect.mjs,逐帧比;Android 真机:`build-android.json` 命令行构建只生�
 Unity 角色读回(我们导到 Unity、又在 Unity 里改过的,或别人在 Unity 里做的)→ Godot / Cocos / Spine JSON:
 
 ```bash
-pnpm from-unity <Unity 角色目录> --to godot|cocos|json [--out 目录] [--ppu 100] [--skin 初始皮肤] [--color-space linear|gamma] [--isolate auto|on|off]
+pnpm from-unity <Unity 角色目录> --to godot|cocos|vat|json [--out 目录] [--ppu 100] [--skin 初始皮肤] [--color-space linear|gamma] [--isolate auto|on|off] [--rp urp|builtin] [--fps 30]
 ```
 
 **按 Unity 的规则读**:带渲染器的物体下面挂着东西 / 被动画驱动时也是骨骼;显示 = `m_Enabled` 且各级 `m_IsActive`;
@@ -307,6 +324,7 @@ Godot / Unity / Cocos 的统一 Runtime Package 与模板在 `runtime-templates/
 | [docs/FORMAT.md](docs/FORMAT.md) | **格式规范** —— 所有运行时的共同契约 |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | 已否决方案及理由 |
 | [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md) | 约束 → 关键帧:求解规则、标准答案的用法、烘焙的坑 |
+| [docs/VAT.md](docs/VAT.md) | Unity 的 VAT 出口:数据怎么排、着色器的规则、表达不了的、验证 |
 
 ## 硬约束
 
