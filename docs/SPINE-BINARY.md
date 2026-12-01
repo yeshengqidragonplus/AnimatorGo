@@ -598,3 +598,19 @@ rotate 那一轮的比对里就这么漏过去了。比对脚本现在在仓库�
 (本机 20 个带单轴时间轴的 4.x 骨架,`--format json` 的产物都这样);真实导出的 JSON 里的单轴时间轴读进来被悄悄丢掉。
 现在写全小写,读的时候两种都认。验证:redwine 转成 JSON 给 4.1 的运行时读(`tools/spine-oracle` 现在清单里可以放 `.json`),
 姿势和原来的 `.skel` 逐骨骼相同。
+
+### 11.4 JSON:clipping 的 `end` 是 slot 的名字(2026-12-01)
+
+`.skel` 里 clipping attachment 的 end slot 是 slot **下标**,JSON 里是 slot 的**名字**(两版都是;真实导出:spineboy-pro 的
+`"clipping": { "type": "clipping", "end": "dust", "vertexCount": 9, … }`)。以前读是「不是数字就取 0」、写是把下标原样写出去 ——
+自洽往返是绿的,真实文件读成 0(遮罩多半一直裁到最后),写出的 JSON 运行时报 `Error reading attachment`、整个骨架加载不了
+(spine-csharp 3.8 / 4.1 实测,任何带 clipping 的骨架 `--format json` 都这样)。
+
+现在:写名字;读的时候名字换成下标,数字(本工具以前写的)仍认,名字找不到当场报错(运行时也拒绝);**不写 `end`** 运行时读成
+「没有 end slot」= 一直裁到最后,模型里记成遮罩自己所在的 slot(`.skel` 里必须有一个下标;end 不在遮罩后面就裁到最后,真实的 `.skel` 里也有这么写的)。
+
+验证(`tools/spine-oracle` 的 `--clips` 模式:让运行时把骨架读进来,列出每个遮罩的 end slot —— 姿势导出里看不到它):
+Easter_card / CardBundle_interface(3.8 的 `.skel`)转成 3.8 / 4.1 的 JSON、JSON 再读回写成 `.skel`,以及 spineboy-pro.json 经过一读一写,
+两个版本的运行时读出来的 end slot 都和原文件一样。
+
+⚠️ clipping / boundingbox / path / point 的 `color`(编辑器显示用,nonessential)JSON 这边还不读不写。

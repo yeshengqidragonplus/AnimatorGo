@@ -138,7 +138,27 @@ function framesFromJson(
 
 // ─── attachment ──────────────────────────────────────────────────────────────
 
-function attachmentFromJson(key: string, j: Json, table: StringTable, is38: boolean): Attachment {
+/**
+ * clipping 的 `end`:JSON 里是 **slot 的名字**(两版都是;真实导出:spineboy-pro 的 `"end": "dust"`),
+ * 模型里和 `.skel` 一样是 slot 下标。
+ *
+ * - 不写 `end`:运行时读成「没有 end slot」,一直裁到绘制顺序的最后(实测,两版都读得进)。模型里没有「没有」的写法
+ *   (`.skel` 里一定有一个下标),记成遮罩自己所在的 slot —— 效果相同:end 不在遮罩后面就裁到最后(spine-convert/clipping.ts)
+ * - 数字:本工具以前把下标原样写进了 JSON(运行时不认,整个骨架加载不了),读的时候仍认
+ * - 名字找不到:运行时直接拒绝这个文件,这里也当场报错,不猜
+ *
+ * ⚠️ 以前这里是 `num(j['end'], 0)` —— 真实文件里的名字全读成 0,遮罩多半就一直裁到最后了。
+ */
+function clipEndFromJson(end: unknown, slotNames: readonly string[], slot: number, key: string): number {
+  if (typeof end === 'number') return end
+  if (typeof end !== 'string') return slot
+  const index = slotNames.indexOf(end)
+  if (index < 0) throw new Error(`clipping "${key}" 的 end slot "${end}" 不存在`)
+  return index
+}
+
+/** slot = 这个 attachment 所在 slot 的下标(clipping 的 end 缺省时要用) */
+function attachmentFromJson(key: string, j: Json, table: StringTable, is38: boolean, slotNames: readonly string[], slot: number): Attachment {
   const type = (str(j['type']) ?? 'region') as AttachmentType
   const nameRef = str(j['name'])
   const path = str(j['path']) ?? (nameRef ?? key)
@@ -214,7 +234,7 @@ function attachmentFromJson(key: string, j: Json, table: StringTable, is38: bool
       break
 
     case 'clipping':
-      data['endSlot'] = num(j['end'], 0)
+      data['endSlot'] = clipEndFromJson(j['end'], slotNames, slot, key)
       setVerts(vertexCount)
       break
   }
@@ -644,10 +664,11 @@ export function fromJson(root: Json, major?: SpineMajor): SkeletonPart {
     const name = str(s['name']) ?? 'default'
     const entries: SkinSlotEntry[] = []
     for (const [slotName, byKey] of Object.entries((s['attachments'] as Json) ?? {})) {
+      const slot = slotNames.indexOf(slotName)
       entries.push({
-        slot: slotNames.indexOf(slotName),
+        slot,
         attachments: Object.entries(byKey as Json).map(([key, j]) =>
-          attachmentFromJson(key, j as Json, table, is38),
+          attachmentFromJson(key, j as Json, table, is38, slotNames, slot),
         ),
       })
     }

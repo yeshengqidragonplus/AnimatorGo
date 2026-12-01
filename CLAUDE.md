@@ -434,6 +434,9 @@ render/   薄适配层。PixiJS / Godot / Unity / Cocos 各一个
   X、Y 两个轴的 mix 不一样的 3.8 放不下,报 loss
 - ⚠️ **4.x JSON 里单轴时间轴的键是全小写的**(`translatex` / `scaley` …;骨骼定义里的 `scaleX` 才是驼峰)—— 写成驼峰运行时直接报
   `Invalid timeline type`、整个文件加载不了。JSON 的写法除了拿真实导出比,还可以让运行时读一遍:`tools/spine-oracle` 的清单里可以放 `.json`
+- ⚠️ **JSON 里 clipping 的 `end` 是 slot 的名字**(`.skel` 里是下标)—— 写成下标运行时报 `Error reading attachment`、整个骨架加载不了;
+  读的时候数字(以前写的)仍认,不写 = 裁到最后。姿势导出里看不到 end slot,验的时候用 `tools/spine-oracle --clips`。
+  见 [SPINE-BINARY.md](docs/SPINE-BINARY.md) 11.4
 - ⚠️ **拿运行时的导出做比对,一边是 NaN / 无穷(导出里是 null)要算失败,不能跳过** —— 跳过的话「约束 mix 写成 NaN」这种整根骨骼坏掉的
   反而一声不响地通过(rotate 那一轮就这么漏了)。比对用 `tools/spine-oracle/compare.mjs`(两份导出逐骨骼比),别重写
 - ⚠️ **图集(`.atlas`)也分版本**:4.0 换了文本的写法(`bounds:` / `offsets:`,缺省值不写),3.8 的运行时只认旧的(每一行都要有、顺序固定),

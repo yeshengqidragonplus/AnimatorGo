@@ -19,6 +19,11 @@
 // 清单文件一行一个 .atlas / .atlas.txt。输出一个 JSON 数组,每个图集一项:读不进来的带 error,读进来的列出每个区域
 // (名字、所在页的名字 / 尺寸 / 格式 / 过滤 / 平铺、x y、宽高、uv、裁剪偏移、原始尺寸、旋转、序号)。
 // 两个版本的运行时字段不全一样,按名字取、没有的写 null,比的时候只比两边都有的。
+//
+// 再一个模式:只列 clipping 遮罩(验 JSON 里 `end` 的读写 —— 姿势导出里看不到它)——
+//   … -- --clips <输出文件> <清单文件>
+// 清单和姿势模式一样(.skel / .skel.bytes / .json)。输出一个 JSON 数组,每个骨架一项:读不进来的带 error,读进来的列出
+// 每个遮罩(皮肤、所在 slot、键名、end slot 的名字和下标 —— 没有 end slot 的是 null、顶点数)。同一个骨架的 .skel 和 .json 两份应当逐项相同。
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -209,8 +214,73 @@ static class Program {
 		return 0;
 	}
 
+	// ── 遮罩模式 ──
+
+	/** 读一个骨架:.json 走运行时的 JSON 读取器(验我们写出的 JSON 运行时认不认),别的当二进制 */
+	static SkeletonData Load (string skel) {
+		string atlasPath = FindAtlas(skel);
+		if (atlasPath == null) throw new Exception("找不到图集");
+		var atlas = new Atlas(atlasPath, new NullTextureLoader());
+		if (skel.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) {
+			var json = new SkeletonJson(atlas);
+			json.Scale = 1;
+			return json.ReadSkeletonData(skel);
+		}
+		var binary = new SkeletonBinary(atlas);
+		binary.Scale = 1;
+		return binary.ReadSkeletonData(skel);
+	}
+
+	static int DumpClips (string[] args) {
+		if (args.Length < 3) {
+			Console.Error.WriteLine("用法:--clips <输出文件> <清单文件>");
+			return 2;
+		}
+		var sb = new StringBuilder("[\n");
+		int done = 0, failed = 0;
+		foreach (string line in File.ReadAllLines(args[2])) {
+			string skel = line.Trim();
+			if (skel.Length == 0) continue;
+			if (done + failed > 0) sb.Append(",\n");
+			sb.Append("{\"source\":").Append(Quote(skel.Replace('\\', '/')));
+			try {
+				SkeletonData data = Load(skel);
+				sb.Append(",\"version\":").Append(Quote(data.Version ?? "")).Append(",\"slots\":").Append(data.Slots.Count).Append(",\"clips\":[");
+				int count = 0;
+				var entries = new List<Skin.SkinEntry>();
+				foreach (Skin skin in data.Skins) {
+					for (int s = 0; s < data.Slots.Count; s++) {
+						entries.Clear();
+						skin.GetAttachments(s, entries);
+						foreach (Skin.SkinEntry entry in entries) {
+							var clip = entry.Attachment as ClippingAttachment;
+							if (clip == null) continue;
+							if (count++ > 0) sb.Append(',');
+							SlotData end = clip.EndSlot;
+							sb.Append("{\"skin\":").Append(Quote(skin.Name)).Append(",\"slot\":").Append(Quote(data.Slots.Items[s].Name)).Append(",\"slotIndex\":").Append(s)
+								.Append(",\"key\":").Append(Quote(entry.Name))
+								.Append(",\"end\":").Append(end == null ? "null" : Quote(end.Name)).Append(",\"endIndex\":").Append(end == null ? "null" : end.Index.ToString(CultureInfo.InvariantCulture))
+								.Append(",\"vertexCount\":").Append(clip.WorldVerticesLength / 2).Append('}');
+						}
+					}
+				}
+				sb.Append("]}");
+				done++;
+			} catch (Exception e) {
+				sb.Append(",\"error\":").Append(Quote(e.GetType().Name + ": " + e.Message)).Append('}');
+				failed++;
+				Console.Error.WriteLine("✗ " + skel + ":" + e.Message);
+			}
+		}
+		sb.Append("\n]\n");
+		File.WriteAllText(args[1], sb.ToString(), new UTF8Encoding(false));
+		Console.WriteLine("读了 " + done + " 个骨架,读不进来 " + failed + " 个 → " + args[1]);
+		return 0;
+	}
+
 	static int Main (string[] args) {
 		if (args.Length > 0 && args[0] == "--atlas") return DumpAtlases(args);
+		if (args.Length > 0 && args[0] == "--clips") return DumpClips(args);
 		if (args.Length < 2) {
 			Console.Error.WriteLine("用法:<输出目录> <清单文件> [每条动画最多几个时刻]");
 			return 2;
@@ -224,20 +294,7 @@ static class Program {
 			string skel = line.Trim();
 			if (skel.Length == 0) continue;
 			try {
-				string atlasPath = FindAtlas(skel);
-				if (atlasPath == null) throw new Exception("找不到图集");
-				var atlas = new Atlas(atlasPath, new NullTextureLoader());
-				// .json 走运行时的 JSON 读取器(验我们写出的 JSON 运行时认不认),别的当二进制
-				SkeletonData data;
-				if (skel.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) {
-					var json = new SkeletonJson(atlas);
-					json.Scale = 1;
-					data = json.ReadSkeletonData(skel);
-				} else {
-					var binary = new SkeletonBinary(atlas);
-					binary.Scale = 1;
-					data = binary.ReadSkeletonData(skel);
-				}
+				SkeletonData data = Load(skel);
 				var skeleton = new Skeleton(data);
 				string source = skel.Replace('\\', '/');
 

@@ -74,7 +74,7 @@ function verticesToJson(v: Vertices): number[] {
 
 // ─── attachment ──────────────────────────────────────────────────────────────
 
-function attachmentToJson(a: Attachment, is38: boolean): Json {
+function attachmentToJson(a: Attachment, is38: boolean, slotNames: readonly string[]): Json {
   const d = a.data
   const out: Json = {}
 
@@ -136,11 +136,15 @@ function attachmentToJson(a: Attachment, is38: boolean): Json {
       put(out, 'rotation', d['rotation'], 0)
       break
 
-    case 'clipping':
-      out['end'] = d['endSlot']
+    case 'clipping': {
+      // end 是 slot 的**名字**(真实导出:spineboy-pro 的 `"end": "dust"`),模型里是下标。
+      // ⚠️ 以前把下标原样写了出去 —— 运行时读不了这个 attachment,整个骨架加载不了(spine-csharp 3.8 / 4.1 实测)
+      const end = d['endSlot'] as number
+      out['end'] = slotNames[end] ?? String(end)
       out['vertexCount'] = d['vertexCount']
       out['vertices'] = verticesToJson(d['vertices'] as Vertices)
       break
+    }
   }
 
   if (a.sequence !== null) {
@@ -592,7 +596,7 @@ export function toJson(part: SkeletonPart): Json {
     const attachments: Json = {}
     for (const entry of skin.slots) {
       const bySlot: Json = {}
-      for (const a of entry.attachments) bySlot[a.key] = attachmentToJson(a, is38)
+      for (const a of entry.attachments) bySlot[a.key] = attachmentToJson(a, is38, slotNames)
       attachments[slotNames[entry.slot] ?? String(entry.slot)] = bySlot
     }
     const j: Json = { name: skin.name, attachments }

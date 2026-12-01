@@ -4,12 +4,14 @@ import { toJson } from './toJson.ts'
 import { readSkeletonPart } from '../binary/readSkeleton.ts'
 import { writeSkeleton } from '../binary/writeSkeleton.ts'
 import { convertSkeleton } from '../../spine-convert/skel/convert.ts'
+import { rangeIn } from '../../spine-convert/clipping.ts'
 
 /**
  * 真实 Spine 导出的 JSON 写法 —— 片段的形状取自真实文件,不是凭文档写的:
  *
  * - 4.1 的 attachment 时间轴、曲线、序列帧:Spine 官方示例 goblins.json / dragon.json(spine-unity 自带)
  * - 4.1 的约束 mix、path 时间轴、隐藏帧、事件:官方示例 spineboy-pro / spineboy-unity / mix-and-match-pro / goblins
+ * - clipping 的 end:官方示例 spineboy-pro(4.1);3.8 手头没有带 clipping 的 JSON 导出,按 spine-csharp 3.8 读我们写出的 JSON 的结果定
  * - 3.8 的曲线:BloomMatch1 里的 3.8.99 导出(`"curve":0.25,"c3":0.75`)
  * - 3.8 的约束 mix、path 时间轴、隐藏帧:手头的 3.8 导出里没有,按 spine-csharp 3.8 SkeletonJson 的读法写
  *
@@ -239,6 +241,77 @@ describe('4.1 JSON:约束 mix 的连锁缺省、path 时间轴、隐藏帧、事
     const old = JSON.parse(text)
     old.animations = { a: { path: { 'spinning guns': { position: [{ time: 1, position: 5 }] } } } }
     expect(timeline(fromJsonText(JSON.stringify(old)), 'a', 'path0')[0]!['value']).toBe(5)
+  })
+})
+
+/**
+ * clipping 的 `end` 在 JSON 里是 **slot 的名字**,模型里(和 .skel 一样)是 slot 下标。
+ *
+ * 片段是 spineboy-pro.json(4.1.23-beta,官方示例)的原样,只去掉了编辑器显示用的 `"color": "ce3a3aff"`(JSON 这边还不读不写它)。
+ * 以前读是 `num(j['end'], 0)`、写是把下标原样写出去,自洽往返一直是绿的:真实文件读成 0(遮罩一直裁到最后),
+ * 写出的 JSON 运行时报 `Error reading attachment`、整个骨架加载不了。
+ *
+ * 运行时这边的依据(黑盒,`tools/spine-oracle --clips`,spine-csharp 3.8 和 4.1 各跑一遍):
+ * - MergeCooking2 的 Easter_card / CardBundle_interface(3.8 的 .skel)写成 JSON、再读回写成 .skel,两版运行时读出来的 end slot
+ *   都和原 .skel 一样;spineboy-pro.json 经过我们一读一写(JSON / .skel)也还是 dust
+ * - 不写 end:读得进,end slot 是 null;名字找不到:整个文件读不进
+ */
+describe('clipping 的 end:JSON 里是 slot 的名字', () => {
+  const clip = {
+    type: 'clipping', end: 'dust', vertexCount: 9,
+    vertices: [66.76, 509.48, 19.98, 434.54, 5.34, 336.28, 22.19, 247.93, 77.98, 159.54, 182.21, -97.56, 1452.26, -99.8, 1454.33, 843.61, 166.57, 841.02],
+  }
+  const text = (version: string, clipping: Record<string, unknown>) =>
+    JSON.stringify({
+      skeleton: { hash: 'x', spine: version, x: 0, y: 0, width: 10, height: 10 },
+      bones: [{ name: 'root' }],
+      slots: [
+        { name: 'portal-bg', bone: 'root' },
+        { name: 'clipping', bone: 'root', attachment: 'clipping' },
+        { name: 'rear-foot', bone: 'root' },
+        { name: 'dust', bone: 'root' },
+        { name: 'muzzle', bone: 'root' },
+      ],
+      skins: [{ name: 'default', attachments: { clipping: { clipping } } }],
+      animations: {},
+    })
+  const clipOf = (part: ReturnType<typeof fromJsonText>) => part.skins[0]!.slots[0]!.attachments[0]!
+  const written = (part: ReturnType<typeof fromJsonText>) =>
+    (toJson(part) as { skins: { attachments: Record<string, Record<string, unknown>> }[] }).skins[0]!.attachments['clipping']!['clipping']
+
+  for (const version of ['4.1.23', '3.8.99']) {
+    it(`⭐ ${version}:名字读成下标(dust = 3,不是 0),写回去与原文件逐项相等`, () => {
+      const part = fromJsonText(text(version, clip))
+      expect(clipOf(part).data['endSlot']).toBe(3)
+      // 遮罩到 dust 为止;读成 0 的话(portal-bg 在遮罩前面)会一直裁到最后,把 muzzle 也裁了
+      expect(rangeIn([0, 1, 2, 3, 4], 1, clipOf(part).data['endSlot'] as number)).toEqual([2, 3])
+      expect(written(part)).toEqual(clip)
+    })
+
+    it(`${version}:过一遍 .skel(里面是下标)再写成 JSON 还是名字`, () => {
+      const back = readSkeletonPart(writeSkeleton(fromJsonText(text(version, clip))))
+      expect(back.failure).toBeNull()
+      expect(clipOf(back).data['endSlot']).toBe(3)
+      expect((written(back) as { end: unknown }).end).toBe('dust')
+    })
+  }
+
+  it('本工具以前把下标写进了 JSON(运行时不认),读的时候仍认,写回去是名字', () => {
+    const part = fromJsonText(text('4.1.23', { ...clip, end: 3 }))
+    expect(clipOf(part).data['endSlot']).toBe(3)
+    expect(written(part)).toEqual(clip)
+  })
+
+  it('不写 end = 一直裁到最后:记成遮罩自己所在的 slot(.skel 里必须有一个下标)', () => {
+    const { end: _end, ...open } = clip
+    const part = fromJsonText(text('4.1.23', open))
+    expect(clipOf(part).data['endSlot']).toBe(1)
+    expect(rangeIn([0, 1, 2, 3, 4], 1, 1)).toEqual([2, 3, 4])
+    expect(clipOf(readSkeletonPart(writeSkeleton(part))).data['endSlot']).toBe(1)
+  })
+
+  it('end 的名字找不到:当场报错(运行时也拒绝这样的文件)', () => {
+    expect(() => fromJsonText(text('4.1.23', { ...clip, end: 'no-such-slot' }))).toThrow(/no-such-slot/)
   })
 })
 
