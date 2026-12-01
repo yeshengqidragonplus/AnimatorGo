@@ -83,6 +83,11 @@ function attachmentToJson(a: Attachment, is38: boolean, slotNames: readonly stri
   // path 与键名相同时省略
   if (d['path'] !== null && d['path'] !== a.key) out['path'] = d['path']
   if (a.nameRef !== null && a.nameRef !== a.key) out['name'] = a.nameRef
+  // boundingbox / path / point / clipping 的 color:编辑器显示用的,模型里有(.skel 带 nonessential,或者 JSON 里写了)就写。
+  // 不按「等于缺省值就省略」:真实导出里写不写对不上这条规则(spineboy-pro 的 clipping 写的正是缺省的 ce3a3aff)
+  const putEditorColor = () => {
+    if (d['color'] !== undefined) out['color'] = hexRgba(d['color'] as number)
+  }
 
   switch (a.type) {
     case 'region':
@@ -120,6 +125,7 @@ function attachmentToJson(a: Attachment, is38: boolean, slotNames: readonly stri
     case 'boundingbox':
       out['vertexCount'] = d['vertexCount']
       out['vertices'] = verticesToJson(d['vertices'] as Vertices)
+      putEditorColor()
       break
 
     case 'path':
@@ -128,12 +134,14 @@ function attachmentToJson(a: Attachment, is38: boolean, slotNames: readonly stri
       out['vertexCount'] = d['vertexCount']
       out['vertices'] = verticesToJson(d['vertices'] as Vertices)
       out['lengths'] = d['lengths']
+      putEditorColor()
       break
 
     case 'point':
       put(out, 'x', d['x'], 0)
       put(out, 'y', d['y'], 0)
       put(out, 'rotation', d['rotation'], 0)
+      putEditorColor()
       break
 
     case 'clipping': {
@@ -143,6 +151,7 @@ function attachmentToJson(a: Attachment, is38: boolean, slotNames: readonly stri
       out['end'] = slotNames[end] ?? String(end)
       out['vertexCount'] = d['vertexCount']
       out['vertices'] = verticesToJson(d['vertices'] as Vertices)
+      putEditorColor()
       break
     }
   }

@@ -1,7 +1,7 @@
 import { SpineOutput } from './output.ts'
 import { DEFAULT_BONE_COLOR, type SkeletonPart } from './readSkeleton.ts'
 import type { Attachment, Skin, Vertices } from './readSkins.ts'
-import { ATTACHMENT_TYPES } from './readSkins.ts'
+import { ATTACHMENT_TYPES, DEFAULT_EDITOR_COLORS } from './readSkins.ts'
 import type { AnimationData, EventDef, SequenceMode, Timeline } from './readAnimations.ts'
 import { ATTACHMENT_DEFORM, ATTACHMENT_SEQUENCE, CURVE_BEZIER, CURVE_LINEAR, CURVE_STEPPED, SEQUENCE_MODES } from './readAnimations.ts'
 
@@ -65,6 +65,11 @@ function writeAttachment(
     out.writeVarInt(a.sequence.digits)
     out.writeVarInt(a.sequence.setupIndex)
   }
+  // 编辑器显示用的颜色(boundingbox / path / point / clipping,只在 nonessential 里)。模型里没有的(从 JSON 读进来、
+  // JSON 里省略了)写 Spine 的缺省值 —— 以前是 `undefined | 0`,写成了全透明的黑
+  const editorColor = () => {
+    if (nonessential) out.writeInt((d['color'] as number | undefined) ?? DEFAULT_EDITOR_COLORS[a.type] ?? -1)
+  }
 
   switch (a.type) {
     case 'region':
@@ -77,7 +82,7 @@ function writeAttachment(
     case 'boundingbox':
       out.writeVarInt(d['vertexCount'] as number)
       writeVertices(out, d['vertices'] as Vertices)
-      if (nonessential) out.writeInt(d['color'] as number)
+      editorColor()
       break
 
     case 'mesh':
@@ -111,19 +116,19 @@ function writeAttachment(
       out.writeVarInt(d['vertexCount'] as number)
       writeVertices(out, d['vertices'] as Vertices)
       for (const n of d['lengths'] as number[]) out.writeFloat(n)
-      if (nonessential) out.writeInt(d['color'] as number)
+      editorColor()
       break
 
     case 'point':
       f('rotation'); f('x'); f('y')
-      if (nonessential) out.writeInt(d['color'] as number)
+      editorColor()
       break
 
     case 'clipping':
       out.writeVarInt(d['endSlot'] as number)
       out.writeVarInt(d['vertexCount'] as number)
       writeVertices(out, d['vertices'] as Vertices)
-      if (nonessential) out.writeInt(d['color'] as number)
+      editorColor()
       break
   }
 }

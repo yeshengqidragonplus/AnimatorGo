@@ -169,6 +169,12 @@ function attachmentFromJson(key: string, j: Json, table: StringTable, is38: bool
     data['vertexCount'] = count
     data['vertices'] = verticesFromJson((j['vertices'] as number[]) ?? [], count)
   }
+  // boundingbox / path / point / clipping 的 color 是编辑器显示用的(nonessential),和 .skel 里那个 int 是同一个东西。
+  // JSON 里写了才记 —— 没写的不补:写回 JSON 照样不写,写带 nonessential 的 .skel 时取 Spine 的缺省值(DEFAULT_EDITOR_COLORS)。
+  // 真实导出里写不写不能按「等于缺省值就省略」猜:spineboy-pro 的 clipping 写的正是缺省的 ce3a3aff
+  const setEditorColor = () => {
+    if (typeof j['color'] === 'string') data['color'] = parseRgba(j['color'], -1)
+  }
 
   switch (type) {
     case 'region':
@@ -218,6 +224,7 @@ function attachmentFromJson(key: string, j: Json, table: StringTable, is38: bool
 
     case 'boundingbox':
       setVerts(vertexCount)
+      setEditorColor()
       break
 
     case 'path':
@@ -225,17 +232,20 @@ function attachmentFromJson(key: string, j: Json, table: StringTable, is38: bool
       data['constantSpeed'] = bool(j['constantSpeed'], true)
       setVerts(vertexCount)
       data['lengths'] = (j['lengths'] as number[]) ?? []
+      setEditorColor()
       break
 
     case 'point':
       data['rotation'] = num(j['rotation'], 0)
       data['x'] = num(j['x'], 0)
       data['y'] = num(j['y'], 0)
+      setEditorColor()
       break
 
     case 'clipping':
       data['endSlot'] = clipEndFromJson(j['end'], slotNames, slot, key)
       setVerts(vertexCount)
+      setEditorColor()
       break
   }
 

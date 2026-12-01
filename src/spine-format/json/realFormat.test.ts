@@ -12,6 +12,7 @@ import { rangeIn } from '../../spine-convert/clipping.ts'
  * - 4.1 的 attachment 时间轴、曲线、序列帧:Spine 官方示例 goblins.json / dragon.json(spine-unity 自带)
  * - 4.1 的约束 mix、path 时间轴、隐藏帧、事件:官方示例 spineboy-pro / spineboy-unity / mix-and-match-pro / goblins
  * - clipping 的 end:官方示例 spineboy-pro(4.1);3.8 手头没有带 clipping 的 JSON 导出,按 spine-csharp 3.8 读我们写出的 JSON 的结果定
+ * - boundingbox / path / point / clipping 的 color:官方示例 spineboy-unity / hero-pro / spineboy-pro(4.1)
  * - 3.8 的曲线:BloomMatch1 里的 3.8.99 导出(`"curve":0.25,"c3":0.75`)
  * - 3.8 的约束 mix、path 时间轴、隐藏帧:手头的 3.8 导出里没有,按 spine-csharp 3.8 SkeletonJson 的读法写
  *
@@ -247,7 +248,7 @@ describe('4.1 JSON:约束 mix 的连锁缺省、path 时间轴、隐藏帧、事
 /**
  * clipping 的 `end` 在 JSON 里是 **slot 的名字**,模型里(和 .skel 一样)是 slot 下标。
  *
- * 片段是 spineboy-pro.json(4.1.23-beta,官方示例)的原样,只去掉了编辑器显示用的 `"color": "ce3a3aff"`(JSON 这边还不读不写它)。
+ * 片段是 spineboy-pro.json(4.1.23-beta,官方示例)的原样。
  * 以前读是 `num(j['end'], 0)`、写是把下标原样写出去,自洽往返一直是绿的:真实文件读成 0(遮罩一直裁到最后),
  * 写出的 JSON 运行时报 `Error reading attachment`、整个骨架加载不了。
  *
@@ -260,6 +261,7 @@ describe('clipping 的 end:JSON 里是 slot 的名字', () => {
   const clip = {
     type: 'clipping', end: 'dust', vertexCount: 9,
     vertices: [66.76, 509.48, 19.98, 434.54, 5.34, 336.28, 22.19, 247.93, 77.98, 159.54, 182.21, -97.56, 1452.26, -99.8, 1454.33, 843.61, 166.57, 841.02],
+    color: 'ce3a3aff',
   }
   const text = (version: string, clipping: Record<string, unknown>) =>
     JSON.stringify({
@@ -312,6 +314,101 @@ describe('clipping 的 end:JSON 里是 slot 的名字', () => {
 
   it('end 的名字找不到:当场报错(运行时也拒绝这样的文件)', () => {
     expect(() => fromJsonText(text('4.1.23', { ...clip, end: 'no-such-slot' }))).toThrow(/no-such-slot/)
+  })
+})
+
+/**
+ * boundingbox / path / point / clipping 的 `color`:编辑器里显示用的(nonessential),和 .skel 里 nonessential 的那个 int 是同一个东西。
+ * 以前 JSON 这边不读不写:JSON → JSON 丢掉,JSON → 带 nonessential 的 .skel 写成 00000000(全透明的黑)。
+ *
+ * 片段原样取自官方示例(4.1.23-beta):spineboy-unity 的 gunspath(path,写了 color)、head(boundingbox)、
+ * projectile source(point,没写);hero-pro 的 weapon-morningstar-path(加权的 path,没写);spineboy-pro 的 clipping。
+ * ⚠️ 写不写不能按「等于缺省值就省略」猜 —— clipping 写的 ce3a3aff 正是缺省值。所以:写了的原样带着,没写的不补;
+ * 要写带 nonessential 的 .skel 时才取缺省值(官方 JSON 格式文档的 "Assume … if omitted":boundingbox 60f000ff、
+ * path ff7f00ff、point f1f100ff、clipping ce3a3aff;手头带 nonessential 的真实 .skel 里 clipping / path 也都是这两个值)。
+ */
+describe('boundingbox / path / point / clipping 的 color(编辑器显示用)', () => {
+  const real = {
+    gunspath: {
+      gunspath: {
+        type: 'path', closed: true, lengths: [559.93, 1219.46], vertexCount: 6,
+        vertices: [169.43, -419.28, 139.24, -43.51, 111.84, 297.59, -220.3, -362.22, -282.74, -117.7, -400, 341.5],
+        color: 'ffffffff',
+      },
+    },
+    'head-bb': {
+      head: {
+        type: 'boundingbox', vertexCount: 6,
+        vertices: [-19.14, -70.3, 40.8, -118.07, 257.77, -115.62, 285.16, 57.18, 120.77, 164.95, -5.07, 76.95],
+        color: '60ef00ff',
+      },
+    },
+    'projectile source': { 'projectile source': { type: 'point', x: 7.43, y: -0.34 } },
+    'weapon-morningstar-path': {
+      'weapon-morningstar-path': {
+        type: 'path', lengths: [0, 0, 0, 0, 0], vertexCount: 15,
+        vertices: [1, 40, -9.12, 0.07, 1, 1, 40, -0.02, 0, 1, 1, 40, 7.9, -0.06, 1, 2, 40, 8.01, 0, 0.5, 41, -7.93, 0, 0.5, 1, 41, -0.03, 0, 1, 1, 41, 8.03, 0.01, 1, 2, 41, 8.17, -0.01, 0.5, 42, -7.76, -0.01, 0.5, 1, 42, -0.05, 0, 1, 1, 42, 8.13, 0.01, 1, 2, 42, 8.26, 0.03, 0.5, 43, -7.68, 0.03, 0.5, 1, 42, 15.92, -0.02, 1, 1, 43, 8.11, -0.08, 1, 1, 43, 8.08, -0.08, 1, 1, 43, 15.13, 0, 1, 1, 40, 72.74, 0.11, 1],
+      },
+    },
+    clipping: {
+      clipping: {
+        type: 'clipping', end: 'dust', vertexCount: 9,
+        vertices: [66.76, 509.48, 19.98, 434.54, 5.34, 336.28, 22.19, 247.93, 77.98, 159.54, 182.21, -97.56, 1452.26, -99.8, 1454.33, 843.61, 166.57, 841.02],
+        color: 'ce3a3aff',
+      },
+    },
+  }
+  // nonessential = 文件头里有 fps / images(带编辑器信息的导出)
+  const text = (nonessential: boolean) =>
+    JSON.stringify({
+      skeleton: { hash: 'x', spine: '4.1.23', x: 0, y: 0, width: 10, height: 10, ...(nonessential ? { images: './images/', audio: '' } : {}) },
+      // 加权的那条 path 引用到 43 号骨骼
+      bones: Array.from({ length: 44 }, (_, i) => (i === 0 ? { name: 'root' } : { name: `b${i}`, parent: 'root' })),
+      slots: [...Object.keys(real), 'dust'].map((name) => ({ name, bone: 'root' })),
+      skins: [{ name: 'default', attachments: real }],
+      animations: {},
+    })
+  type Part = ReturnType<typeof fromJsonText>
+  const colors = (part: Part) =>
+    Object.fromEntries(part.skins[0]!.slots.map((e) => {
+      const c = e.attachments[0]!.data['color'] as number | undefined
+      return [part.slots[e.slot]!.name, c === undefined ? null : (c >>> 0).toString(16).padStart(8, '0')]
+    }))
+  const writtenColors = (part: Part) => {
+    const attachments = (toJson(part) as { skins: { attachments: Record<string, Record<string, { color?: string }>> }[] }).skins[0]!.attachments
+    return Object.fromEntries(Object.entries(attachments).map(([slot, byKey]) => [slot, Object.values(byKey)[0]!.color ?? null]))
+  }
+
+  it('⭐ 写回的 attachments 与原文件逐项相等:写了 color 的照写,没写的不补', () => {
+    for (const nonessential of [true, false]) {
+      const out = toJson(fromJsonText(text(nonessential))) as { skins: { attachments: unknown }[] }
+      // 过一遍 JSON 文本:值是 undefined 的键不算数
+      expect(JSON.parse(JSON.stringify(out.skins[0]!.attachments))).toEqual(real)
+    }
+  })
+
+  it('读进模型:写了的是那个值,没写的没有', () => {
+    expect(colors(fromJsonText(text(true)))).toEqual({
+      gunspath: 'ffffffff', 'head-bb': '60ef00ff', 'projectile source': null, 'weapon-morningstar-path': null, clipping: 'ce3a3aff',
+    })
+  })
+
+  it('⭐ 写成带 nonessential 的 .skel:写了的原样,没写的取 Spine 的缺省值(以前全是 00000000)', () => {
+    const back = readSkeletonPart(writeSkeleton(fromJsonText(text(true))))
+    expect(back.failure).toBeNull()
+    const expected = {
+      gunspath: 'ffffffff', 'head-bb': '60ef00ff', 'projectile source': 'f1f100ff', 'weapon-morningstar-path': 'ff7f00ff', clipping: 'ce3a3aff',
+    }
+    expect(colors(back)).toEqual(expected)
+    // .skel 里一定有这个颜色,再写成 JSON 就都写出来
+    expect(writtenColors(back)).toEqual(expected)
+  })
+
+  it('不带 nonessential 的 .skel 里没有这个颜色:读回来没有,写成 JSON 也不写', () => {
+    const back = readSkeletonPart(writeSkeleton(fromJsonText(text(false))))
+    expect(back.failure).toBeNull()
+    expect(Object.values(colors(back))).toEqual([null, null, null, null, null])
+    expect(Object.values(writtenColors(back))).toEqual([null, null, null, null, null])
   })
 })
 

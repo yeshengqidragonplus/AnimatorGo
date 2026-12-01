@@ -21,6 +21,19 @@ export const ATTACHMENT_TYPES = [
 
 export type AttachmentType = (typeof ATTACHMENT_TYPES)[number]
 
+/**
+ * 编辑器里显示用的颜色(RGBA8888,运行时不用):只有这四种 attachment 有,`.skel` 里只在 nonessential 数据里,
+ * JSON 里是可以省略的 `color`。这里是省略时 Spine 取的值(官方 JSON 格式文档的 "Assume … if omitted";
+ * 手头带 nonessential 的真实 `.skel` 里 clipping 全是 ce3a3aff、path 全是 ff7f00ff)—— 模型里没有 color、
+ * 又要写带 nonessential 的 `.skel` 时用。按有符号 int32 存,与 readInt 一致。
+ */
+export const DEFAULT_EDITOR_COLORS: Readonly<Partial<Record<AttachmentType, number>>> = {
+  boundingbox: 0x60f000ff | 0,
+  path: 0xff7f00ff | 0,
+  point: 0xf1f100ff | 0,
+  clipping: 0xce3a3aff | 0,
+}
+
 /** 4.1 新增。3.8 没有对应物,降级时必丢。 */
 export interface Sequence {
   readonly count: number

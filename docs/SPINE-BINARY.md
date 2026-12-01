@@ -613,4 +613,21 @@ rotate 那一轮的比对里就这么漏过去了。比对脚本现在在仓库�
 Easter_card / CardBundle_interface(3.8 的 `.skel`)转成 3.8 / 4.1 的 JSON、JSON 再读回写成 `.skel`,以及 spineboy-pro.json 经过一读一写,
 两个版本的运行时读出来的 end slot 都和原文件一样。
 
-⚠️ clipping / boundingbox / path / point 的 `color`(编辑器显示用,nonessential)JSON 这边还不读不写。
+### 11.5 JSON:boundingbox / path / point / clipping 的 `color`(2026-12-01)
+
+这四种 attachment 有一个编辑器里显示用的颜色(运行时不用):`.skel` 里是 nonessential 数据里的一个 int,JSON 里是可以省略的 `color`。
+以前 JSON 这边不读不写 —— JSON → JSON 丢掉,JSON → 带 nonessential 的 `.skel` 写成 `00000000`(`undefined | 0`,全透明的黑)。
+
+现在:JSON 里写了才记进模型,没写的不补;模型里有(`.skel` 带 nonessential,或者 JSON 里写了)就写进 JSON;
+写带 nonessential 的 `.skel` 而模型里没有时,取 Spine 省略时的值(`DEFAULT_EDITOR_COLORS`,官方 JSON 格式文档的 "Assume … if omitted"):
+
+| boundingbox | path | point | clipping |
+|---|---|---|---|
+| `60f000ff` | `ff7f00ff` | `f1f100ff` | `ce3a3aff` |
+
+⚠️ 写 JSON 时**不能按「等于缺省值就省略」**:真实导出对不上这条规则 —— spineboy-pro 的 clipping 写的 `ce3a3aff` 正是缺省值,
+boundingbox 写的是 `60ef00ff`(和缺省值差一位),hero-pro 的 path、spineboy-unity 的 point 没写。所以原样带着,不猜。
+
+验证:官方示例里带这四种 attachment 的 5 个 JSON(14 个 attachment,4 个写了 color)读进来再写出去,这些 attachment 逐项相同;
+转成带 nonessential 的 `.skel`,没写 color 的存的是上表的值,4.1 的运行时读得进;本机带 nonessential 的真实 `.skel` 里的
+(clipping 全是 `ce3a3aff`、path 全是 `ff7f00ff`)经过 skel → JSON → skel 还是原值。
